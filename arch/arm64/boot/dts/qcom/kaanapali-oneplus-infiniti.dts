@@ -229,6 +229,10 @@
 		};
 	};
 
+	project-info {
+		compatible = "oneplus,project-info";
+	};
+
 	reserved-memory {
 		#address-cells = <2>;
 		#size-cells = <2>;
@@ -854,6 +858,13 @@
 &remoteproc_adsp {
 	firmware-name = "qcom/kaanapali/oneplus/infiniti/adsp.mdt",
 			"qcom/kaanapali/oneplus/infiniti/adsp_dtb.mdt";
+
+	status = "okay";
+};
+
+&remoteproc_mpss {
+	firmware-name = "qcom/kaanapali/oneplus/infiniti/modem.mdt",
+			"qcom/kaanapali/oneplus/infiniti/modem_dtb.mdt";
 
 	status = "okay";
 };
