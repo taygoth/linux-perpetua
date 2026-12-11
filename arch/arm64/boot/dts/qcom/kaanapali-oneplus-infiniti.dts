@@ -854,6 +854,13 @@
 	status = "okay";
 };
 
+&remoteproc_cdsp {
+	firmware-name = "qcom/kaanapali/oneplus/infiniti/cdsp.mdt",
+			"qcom/kaanapali/oneplus/infiniti/cdsp_dtb.mdt";
+
+	status = "okay";
+};
+
 &spi19 {
 	status = "okay";
 
