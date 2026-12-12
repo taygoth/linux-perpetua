@@ -38,6 +38,18 @@
 #define IMX906_REG_AGAIN		CCI_REG16(0x0204)
 #define IMX906_AGAIN_MIN		0
 #define IMX906_AGAIN_MAX		0x3c00
+#define IMX906_AGAIN_UNIT		16384
+
+/*
+ * In the dual conversion gain mode the analogue gain above applies to the
+ * high conversion gain readout, and this one to the low; the sensor merges
+ * the two as if the low were a quarter of the high. The low readout cannot
+ * go under 1x, so the mode takes 4x and up.
+ */
+#define IMX906_REG_AGAIN_LCG		CCI_REG16(0x0216)
+#define IMX906_DCG_RATIO		4
+#define IMX906_DCG_AGAIN_MIN		(IMX906_AGAIN_UNIT - \
+					 IMX906_AGAIN_UNIT / IMX906_DCG_RATIO)
 
 /* Digital gain: 8.8 fixed point */
 #define IMX906_REG_DGAIN		CCI_REG16(0x020e)
@@ -1151,6 +1163,7 @@ struct imx906 {
 	struct v4l2_ctrl *vblank;
 	struct v4l2_ctrl *hblank;
 	struct v4l2_ctrl *exposure;
+	struct v4l2_ctrl *again;
 	const struct imx906_mode *mode;
 	u8 *qsc;
 };
@@ -1208,6 +1221,18 @@ static int imx906_power_off(struct device *dev)
 	return 0;
 }
 
+static bool imx906_is_dcg(const struct imx906_mode *mode)
+{
+	return mode->code == MEDIA_BUS_FMT_SRGGB12_1X12;
+}
+
+/* The low conversion gain code for high conversion gain code @code */
+static u32 imx906_lcg_code(u32 code)
+{
+	return IMX906_AGAIN_UNIT -
+	       (IMX906_AGAIN_UNIT - code) * IMX906_DCG_RATIO;
+}
+
 static int imx906_s_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct imx906 *imx906 = container_of(ctrl->handler, struct imx906,
@@ -1241,6 +1266,9 @@ static int imx906_s_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_ANALOGUE_GAIN:
 		ret = cci_write(imx906->regmap, IMX906_REG_AGAIN,
 				ctrl->val, NULL);
+		if (imx906_is_dcg(mode))
+			cci_write(imx906->regmap, IMX906_REG_AGAIN_LCG,
+				  imx906_lcg_code(ctrl->val), &ret);
 		break;
 	case V4L2_CID_DIGITAL_GAIN:
 		ret = cci_write(imx906->regmap, IMX906_REG_DGAIN,
@@ -1309,9 +1337,10 @@ static int imx906_init_controls(struct imx906 *imx906)
 					     1,
 					     mode->vts - IMX906_EXPOSURE_MARGIN);
 
-	v4l2_ctrl_new_std(hdl, &imx906_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
-			  IMX906_AGAIN_MIN, IMX906_AGAIN_MAX, 1,
-			  IMX906_AGAIN_MIN);
+	imx906->again = v4l2_ctrl_new_std(hdl, &imx906_ctrl_ops,
+					  V4L2_CID_ANALOGUE_GAIN,
+					  IMX906_AGAIN_MIN, IMX906_AGAIN_MAX, 1,
+					  IMX906_AGAIN_MIN);
 
 	v4l2_ctrl_new_std(hdl, &imx906_ctrl_ops, V4L2_CID_DIGITAL_GAIN,
 			  IMX906_DGAIN_MIN, IMX906_DGAIN_MAX, 1,
@@ -1449,7 +1478,7 @@ static int imx906_enum_frame_size(struct v4l2_subdev *sd,
 static int imx906_set_mode(struct imx906 *imx906,
 			   const struct imx906_mode *mode)
 {
-	u32 hblank, vblank;
+	u32 hblank, vblank, again_min;
 	int ret;
 
 	if (imx906->mode == mode)
@@ -1472,6 +1501,12 @@ static int imx906_set_mode(struct imx906 *imx906,
 	hblank = mode->hts - mode->width;
 	ret = __v4l2_ctrl_modify_range(imx906->hblank, hblank, hblank, 1,
 				       hblank);
+	if (ret)
+		return ret;
+
+	again_min = imx906_is_dcg(mode) ? IMX906_DCG_AGAIN_MIN : IMX906_AGAIN_MIN;
+	ret = __v4l2_ctrl_modify_range(imx906->again, again_min,
+				       IMX906_AGAIN_MAX, 1, again_min);
 	if (ret)
 		return ret;
 
