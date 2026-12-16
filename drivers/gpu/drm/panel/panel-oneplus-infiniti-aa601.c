@@ -6,6 +6,11 @@
  * (timing@sdc_fhd_60). Sub-pixel rendering is left to the DDIC: the vendor
  * "SPR in AP" commands and the native 4:2:2 PPS are not sent, the panel
  * takes RGB DSC.
+ *
+ * For an always-on display the compositor sets the ambient attribute while
+ * its lock screen shows the always-on picture. A blank then keeps the panel
+ * powered and puts it in the vendor's low power always-on mode, which shows
+ * the last frame from the panel's memory while the host powers down.
  */
 
 #include <linux/backlight.h>
@@ -13,6 +18,7 @@
 #include <linux/gpio/consumer.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/regulator/consumer.h>
 
 #include <drm/display/drm_dsc.h>
@@ -90,11 +96,131 @@ struct oneplus_aa601 {
 	struct regulator_bulk_data *supplies;
 	struct gpio_desc *reset_gpio;
 	struct gpio_desc *enable_gpio;
+
+	/* Protects the always-on state below. */
+	struct mutex lock;
+	bool ambient;		/* set by the compositor */
+	bool lit;		/* between enable and disable */
+	bool low_power;		/* in the always-on mode */
+	bool retained;		/* kept powered through the last blank */
+	bool shutting_down;
+	bool powered_off;	/* cut by shutdown */
+	bool dim;		/* the low always-on level */
+	bool ulp;		/* the ultra low power always-on mode */
+	bool dim_sent, ulp_sent;	/* what the panel has now */
 };
 
 static inline struct oneplus_aa601 *to_oneplus_aa601(struct drm_panel *panel)
 {
 	return container_of(panel, struct oneplus_aa601, panel);
+}
+
+/*
+ * The vendor DT's aod-low-mode-command or aod-high-mode-command, and its
+ * ultra-low-power-aod-on-command or -off-command, for what changed since
+ * the panel last got them.
+ */
+static int oneplus_aa601_low_power_update(struct oneplus_aa601 *ctx)
+{
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+
+	if (ctx->dim != ctx->dim_sent) {
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x00);
+		if (ctx->dim)
+			mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
+						     0x00, 0x00, 0x01, 0xca);
+		else
+			mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
+						     0x00, 0x00, 0x03, 0xdd);
+		if (!dsi_ctx.accum_err)
+			ctx->dim_sent = ctx->dim;
+	}
+	if (ctx->ulp != ctx->ulp_sent) {
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x2d);
+		mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0x8a, ctx->ulp ? 0x1d : 0x00);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x00);
+		if (!dsi_ctx.accum_err)
+			ctx->ulp_sent = ctx->ulp;
+	}
+
+	return dsi_ctx.accum_err;
+}
+
+/*
+ * The vendor DT's lp1-command, which ends on the high always-on level, then
+ * the chosen level and mode.
+ * The levels are 0x51 codes of the panel's idle mode, not of the
+ * backlight's range.
+ */
+static int oneplus_aa601_low_power_on(struct oneplus_aa601 *ctx)
+{
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_ENTER_IDLE_MODE, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x2d);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x8a, 0x00, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x51);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xa5, 0xcc, 0xcc, 0xcc, 0xcc, 0x22, 0x22);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xa6, 0xcc, 0xcc, 0xcc, 0xc9, 0x22, 0x22);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xa7, 0xc9, 0xc9, 0x00, 0x00, 0x22, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x52);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x85, 0x47, 0x47, 0x47, 0x47, 0x00, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x86, 0x48, 0x48, 0x48, 0x46, 0x00, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x87, 0x46, 0x46, 0x00, 0x00, 0x00, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
+				     0x00, 0x00, 0x03, 0xdd);
+	if (dsi_ctx.accum_err)
+		return dsi_ctx.accum_err;
+	ctx->dim_sent = false;
+	ctx->ulp_sent = false;
+
+	return oneplus_aa601_low_power_update(ctx);
+}
+
+/*
+ * ultra-low-power-aod-off-command, then nolp-command, then the backlight's
+ * own level.
+ */
+static int oneplus_aa601_low_power_off(struct oneplus_aa601 *ctx)
+{
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x2d);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x8a, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_EXIT_IDLE_MODE, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x51);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xa5, 0xcc, 0xcc, 0xcc, 0xc7, 0x22, 0x22);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xa6, 0xc7, 0xc7, 0xc7, 0xc7, 0x22, 0x22);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xa7, 0xc7, 0xc7, 0x00, 0x00, 0x22, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x52);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x85, 0x47, 0x47, 0x47, 0x48, 0x00, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x86, 0x48, 0x48, 0x48, 0x48, 0x00, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x87, 0x48, 0x48, 0x00, 0x00, 0x00, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x53);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x01);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x63);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf1, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00,
+				     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+				     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf3, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x20, 0x20,
+				     0x20, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf4, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf0, 0xf0, 0xf0,
+				     0xf0, 0xf0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x53);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x00);
+	if (dsi_ctx.accum_err)
+		return dsi_ctx.accum_err;
+
+	if (!ctx->panel.backlight)
+		return 0;
+
+	return mipi_dsi_dcs_set_display_brightness_large(ctx->dsi,
+			ctx->panel.backlight->props.brightness);
 }
 
 static int oneplus_aa601_power_on(struct oneplus_aa601 *ctx)
@@ -623,6 +749,15 @@ static int oneplus_aa601_prepare(struct drm_panel *panel)
 	struct drm_dsc_picture_parameter_set pps;
 	int ret;
 
+	/* Kept powered through an always-on blank: nothing to set up. */
+	mutex_lock(&ctx->lock);
+	if (ctx->retained) {
+		mutex_unlock(&ctx->lock);
+		return 0;
+	}
+	ctx->low_power = false;
+	mutex_unlock(&ctx->lock);
+
 	ret = oneplus_aa601_power_on(ctx);
 	if (ret) {
 		dev_err(dev, "failed to power on panel: %d\n", ret);
@@ -656,10 +791,56 @@ err_power_off:
 	return ret;
 }
 
+static int oneplus_aa601_enable(struct drm_panel *panel)
+{
+	struct oneplus_aa601 *ctx = to_oneplus_aa601(panel);
+	int ret = 0;
+
+	mutex_lock(&ctx->lock);
+	ctx->retained = false;
+	ctx->lit = true;
+	/*
+	 * With ambient still set the host only woke to draw the next always-on
+	 * frame, and the panel stays in the always-on mode.
+	 */
+	if (ctx->low_power && !ctx->ambient) {
+		ret = oneplus_aa601_low_power_off(ctx);
+		if (ret)
+			dev_err(&ctx->dsi->dev, "failed to leave the always-on mode: %d\n", ret);
+		else
+			ctx->low_power = false;
+	} else if (ctx->low_power) {
+		ret = oneplus_aa601_low_power_update(ctx);
+	}
+	mutex_unlock(&ctx->lock);
+
+	return ret;
+}
+
 static int oneplus_aa601_disable(struct drm_panel *panel)
 {
 	struct oneplus_aa601 *ctx = to_oneplus_aa601(panel);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+	int ret;
+
+	mutex_lock(&ctx->lock);
+	ctx->lit = false;
+	if (ctx->powered_off) {
+		mutex_unlock(&ctx->lock);
+		return 0;
+	}
+	if (ctx->ambient && !ctx->shutting_down) {
+		ret = ctx->low_power ? oneplus_aa601_low_power_update(ctx) :
+				       oneplus_aa601_low_power_on(ctx);
+		if (!ret) {
+			ctx->low_power = true;
+			ctx->retained = true;
+			mutex_unlock(&ctx->lock);
+			return 0;
+		}
+		dev_err(&ctx->dsi->dev, "failed to enter the always-on mode: %d\n", ret);
+	}
+	mutex_unlock(&ctx->lock);
 
 	mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 20);
@@ -671,6 +852,14 @@ static int oneplus_aa601_unprepare(struct drm_panel *panel)
 {
 	struct oneplus_aa601 *ctx = to_oneplus_aa601(panel);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+
+	mutex_lock(&ctx->lock);
+	if (ctx->retained || ctx->powered_off) {
+		mutex_unlock(&ctx->lock);
+		return 0;
+	}
+	ctx->low_power = false;
+	mutex_unlock(&ctx->lock);
 
 	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 120);
@@ -713,6 +902,7 @@ static int oneplus_aa601_get_modes(struct drm_panel *panel,
 
 static const struct drm_panel_funcs oneplus_aa601_panel_funcs = {
 	.prepare = oneplus_aa601_prepare,
+	.enable = oneplus_aa601_enable,
 	.disable = oneplus_aa601_disable,
 	.unprepare = oneplus_aa601_unprepare,
 	.get_modes = oneplus_aa601_get_modes,
@@ -723,8 +913,19 @@ static int oneplus_aa601_bl_update_status(struct backlight_device *bl)
 	struct mipi_dsi_device *dsi = bl_get_data(bl);
 	struct oneplus_aa601 *ctx = mipi_dsi_get_drvdata(dsi);
 	u16 brightness = backlight_get_brightness(bl);
+	bool hold;
 
 	if (!ctx->panel.prepared)
+		return 0;
+
+	/*
+	 * The always-on mode has a level of its own, and blanking the
+	 * backlight on the way into it would show a dark frame.
+	 */
+	mutex_lock(&ctx->lock);
+	hold = ctx->low_power || (ctx->ambient && backlight_is_blank(bl));
+	mutex_unlock(&ctx->lock);
+	if (hold)
 		return 0;
 
 	return mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);
@@ -779,6 +980,11 @@ static int oneplus_aa601_probe(struct mipi_dsi_device *dsi)
 	ctx->dsi = dsi;
 	mipi_dsi_set_drvdata(dsi, ctx);
 
+	ret = devm_mutex_init(dev, &ctx->lock);
+	if (ret)
+		return ret;
+	ctx->ulp = true;
+
 	dsi->lanes = 4;
 	dsi->format = MIPI_DSI_FMT_RGB101010;
 	dsi->mode_flags = MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT;
@@ -812,6 +1018,143 @@ static int oneplus_aa601_probe(struct mipi_dsi_device *dsi)
 	return 0;
 }
 
+static ssize_t ambient_show(struct device *dev, struct device_attribute *attr,
+			    char *buf)
+{
+	struct oneplus_aa601 *ctx = mipi_dsi_get_drvdata(to_mipi_dsi_device(dev));
+	bool ambient;
+
+	mutex_lock(&ctx->lock);
+	ambient = ctx->ambient;
+	mutex_unlock(&ctx->lock);
+
+	return sysfs_emit(buf, "%u\n", ambient);
+}
+
+static ssize_t ambient_store(struct device *dev, struct device_attribute *attr,
+			     const char *buf, size_t count)
+{
+	struct oneplus_aa601 *ctx = mipi_dsi_get_drvdata(to_mipi_dsi_device(dev));
+	bool ambient;
+	int ret;
+
+	ret = kstrtobool(buf, &ambient);
+	if (ret)
+		return ret;
+
+	mutex_lock(&ctx->lock);
+	ctx->ambient = ambient;
+	/* On a lit panel leave the always-on mode now, else at the next enable. */
+	if (!ambient && ctx->low_power && ctx->lit) {
+		ret = oneplus_aa601_low_power_off(ctx);
+		if (!ret)
+			ctx->low_power = false;
+	}
+	mutex_unlock(&ctx->lock);
+
+	return ret ?: count;
+}
+static DEVICE_ATTR_RW(ambient);
+
+static const char * const oneplus_aa601_ambient_levels[] = { "high", "low" };
+
+static ssize_t ambient_brightness_show(struct device *dev,
+				       struct device_attribute *attr, char *buf)
+{
+	struct oneplus_aa601 *ctx = mipi_dsi_get_drvdata(to_mipi_dsi_device(dev));
+	bool dim;
+
+	mutex_lock(&ctx->lock);
+	dim = ctx->dim;
+	mutex_unlock(&ctx->lock);
+
+	return sysfs_emit(buf, "%s\n", oneplus_aa601_ambient_levels[dim]);
+}
+
+static ssize_t ambient_brightness_store(struct device *dev,
+					struct device_attribute *attr,
+					const char *buf, size_t count)
+{
+	struct oneplus_aa601 *ctx = mipi_dsi_get_drvdata(to_mipi_dsi_device(dev));
+	int level, ret = 0;
+
+	level = sysfs_match_string(oneplus_aa601_ambient_levels, buf);
+	if (level < 0)
+		return level;
+
+	mutex_lock(&ctx->lock);
+	ctx->dim = level == 1;
+	if (ctx->low_power && ctx->lit)
+		ret = oneplus_aa601_low_power_update(ctx);
+	mutex_unlock(&ctx->lock);
+
+	return ret ?: count;
+}
+static DEVICE_ATTR_RW(ambient_brightness);
+
+static ssize_t ambient_low_power_show(struct device *dev,
+				      struct device_attribute *attr, char *buf)
+{
+	struct oneplus_aa601 *ctx = mipi_dsi_get_drvdata(to_mipi_dsi_device(dev));
+	bool ulp;
+
+	mutex_lock(&ctx->lock);
+	ulp = ctx->ulp;
+	mutex_unlock(&ctx->lock);
+
+	return sysfs_emit(buf, "%u\n", ulp);
+}
+
+static ssize_t ambient_low_power_store(struct device *dev,
+				       struct device_attribute *attr,
+				       const char *buf, size_t count)
+{
+	struct oneplus_aa601 *ctx = mipi_dsi_get_drvdata(to_mipi_dsi_device(dev));
+	bool ulp;
+	int ret;
+
+	ret = kstrtobool(buf, &ulp);
+	if (ret)
+		return ret;
+
+	mutex_lock(&ctx->lock);
+	ctx->ulp = ulp;
+	if (ctx->low_power && ctx->lit)
+		ret = oneplus_aa601_low_power_update(ctx);
+	mutex_unlock(&ctx->lock);
+
+	return ret ?: count;
+}
+static DEVICE_ATTR_RW(ambient_low_power);
+
+static struct attribute *oneplus_aa601_attrs[] = {
+	&dev_attr_ambient.attr,
+	&dev_attr_ambient_brightness.attr,
+	&dev_attr_ambient_low_power.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(oneplus_aa601);
+
+static void oneplus_aa601_shutdown(struct mipi_dsi_device *dsi)
+{
+	struct oneplus_aa601 *ctx = mipi_dsi_get_drvdata(dsi);
+
+	mutex_lock(&ctx->lock);
+	ctx->shutting_down = true;
+	/*
+	 * Kept lit in the always-on mode with the host off, so no blank will
+	 * come: cut the power.
+	 */
+	if (ctx->retained) {
+		gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+		oneplus_aa601_power_off(ctx);
+		ctx->retained = false;
+		ctx->low_power = false;
+		ctx->powered_off = true;
+	}
+	mutex_unlock(&ctx->lock);
+}
+
 static const struct of_device_id oneplus_aa601_of_match[] = {
 	{ .compatible = "oneplus,infiniti-aa601" },
 	{ /* sentinel */ }
@@ -820,7 +1163,9 @@ MODULE_DEVICE_TABLE(of, oneplus_aa601_of_match);
 
 static struct mipi_dsi_driver oneplus_aa601_driver = {
 	.probe = oneplus_aa601_probe,
+	.shutdown = oneplus_aa601_shutdown,
 	.driver = {
+		.dev_groups = oneplus_aa601_groups,
 		.name = "panel-oneplus-infiniti-aa601",
 		.of_match_table = oneplus_aa601_of_match,
 	},
