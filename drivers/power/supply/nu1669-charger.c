@@ -34,6 +34,7 @@
 #include <linux/mod_devicetable.h>
 #include <linux/mutex.h>
 #include <linux/pm.h>
+#include <linux/pm_wakeirq.h>
 #include <linux/pm_wakeup.h>
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
@@ -823,6 +824,11 @@ static int nu1669_probe(struct i2c_client *client)
 	if (ret)
 		return dev_err_probe(dev, ret,
 				     "failed to request the power-good interrupt\n");
+
+	/* Placing the phone on a pad or lifting it off wakes the system. */
+	ret = devm_pm_set_wake_irq(dev, irq);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to set the wake interrupt\n");
 
 	if (nu1669_online(nu))
 		nu1669_log_link(nu);
