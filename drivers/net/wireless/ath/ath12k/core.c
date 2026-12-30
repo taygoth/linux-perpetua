@@ -182,7 +182,10 @@ static int ath12k_core_suspend_wow(struct ath12k_base *ab)
 
 	wiphy_lock(wiphy);
 
-	ath12k_hif_bw_control(ab, ATH12K_BW_PAUSE);
+	ret = ath12k_hif_pm(ab, ATH12K_PM_CORE, ATH12K_PM_BEGIN);
+	if (ret)
+		goto unlock;
+
 	ret = ath12k_mac_wait_tx_complete(ar);
 	if (ret) {
 		ath12k_warn(ab, "failed to wait tx complete: %d\n", ret);
@@ -192,26 +195,36 @@ static int ath12k_core_suspend_wow(struct ath12k_base *ab)
 	ret = ath12k_wow_enable(ar);
 	if (ret) {
 		ath12k_warn(ab, "failed to enable wow during suspend: %d\n", ret);
-		if (ret == -ETIMEDOUT)
+		if (ret == -ETIMEDOUT) {
+			if (ab->hif.bw_managed)
+				ret = ath12k_hif_pm(ab, ATH12K_PM_CORE, ATH12K_PM_BLOCK);
 			goto unlock;
+		}
 		goto out;
 	}
 
 	ath12k_hif_irq_disable(ab);
 	ath12k_hif_ce_irq_disable(ab);
 
-	ret = ath12k_hif_suspend(ab);
+	ret = ath12k_hif_pm(ab, ATH12K_PM_CORE, ATH12K_PM_ENTER);
 	if (ret) {
 		ath12k_warn(ab, "failed to suspend hif: %d\n", ret);
-		ath12k_hif_ce_irq_enable(ab);
-		ath12k_hif_irq_enable(ab);
-		if (ath12k_wow_wakeup(ar))
+		if (READ_ONCE(ab->hif.io_blocked))
 			goto unlock;
+		if (ath12k_hif_pm_enable_irqs(ab, ATH12K_PM_CORE)) {
+			ret = -ENOTRECOVERABLE;
+			goto unlock;
+		}
+		if (ath12k_wow_wakeup(ar)) {
+			if (ab->hif.bw_managed)
+				ret = ath12k_hif_pm(ab, ATH12K_PM_CORE, ATH12K_PM_BLOCK);
+			goto unlock;
+		}
 	}
 
 out:
-	if (ret)
-		ath12k_hif_bw_control(ab, ATH12K_BW_RESUME);
+	if (ret && ath12k_hif_pm(ab, ATH12K_PM_CORE, ATH12K_PM_FINISH))
+		ret = -ENOTRECOVERABLE;
 unlock:
 	wiphy_unlock(wiphy);
 
@@ -223,22 +236,25 @@ static int ath12k_core_resume_wow(struct ath12k_base *ab)
 	struct ath12k *ar = ab->pdevs[0].ar;
 	int ret;
 
-	ret = ath12k_hif_resume(ab);
+	ret = ath12k_hif_pm(ab, ATH12K_PM_CORE, ATH12K_PM_EXIT);
 	if (ret) {
 		ath12k_warn(ab, "failed to resume hif: %d\n", ret);
 		return ret;
 	}
 
-	ath12k_hif_ce_irq_enable(ab);
-	ath12k_hif_irq_enable(ab);
+	ret = ath12k_hif_pm_enable_irqs(ab, ATH12K_PM_CORE);
+	if (ret)
+		return ret;
 
 	ret = ath12k_wow_wakeup(ar);
-	if (ret)
+	if (ret) {
 		ath12k_warn(ab, "failed to wake up from wow: %d\n", ret);
-	else
-		ath12k_hif_bw_control(ab, ATH12K_BW_RESUME);
+		if (ab->hif.bw_managed)
+			return ath12k_hif_pm(ab, ATH12K_PM_CORE, ATH12K_PM_BLOCK);
+		return ret;
+	}
 
-	return ret;
+	return ath12k_hif_pm(ab, ATH12K_PM_CORE, ATH12K_PM_FINISH);
 }
 
 int ath12k_core_suspend(struct ath12k_base *ab)
