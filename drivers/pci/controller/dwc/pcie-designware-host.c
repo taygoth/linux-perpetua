@@ -1132,7 +1132,9 @@ int dw_pcie_setup_rc(struct dw_pcie_rp *pp)
 	 */
 	dw_pcie_dbi_ro_wr_en(pci);
 
-	dw_pcie_setup(pci);
+	ret = dw_pcie_setup(pci);
+	if (ret)
+		goto err_disable;
 
 	dw_pcie_msi_init(pp);
 
@@ -1169,8 +1171,11 @@ int dw_pcie_setup_rc(struct dw_pcie_rp *pp)
 	 */
 	if (pp->bridge->child_ops == &dw_child_pcie_ops || pp->ecam_enabled) {
 		ret = dw_pcie_iatu_setup(pp);
-		if (ret)
+		if (ret) {
+			if (pci->initial_link_speed)
+				goto err_disable;
 			return ret;
+		}
 	}
 
 	dw_pcie_writel_dbi(pci, PCI_BASE_ADDRESS_0, 0);
@@ -1179,6 +1184,16 @@ int dw_pcie_setup_rc(struct dw_pcie_rp *pp)
 	dw_pcie_writew_dbi(pci, PCI_CLASS_DEVICE, PCI_CLASS_BRIDGE_PCI);
 
 	val = dw_pcie_readl_dbi(pci, LINK_WIDTH_SPEED_CTRL);
+	if (pci->initial_link_speed && val == 0xffffffff) {
+		ret = -EIO;
+		goto err_disable;
+	}
+
+	/* Width setup also writes LNKCAP. Recheck before requesting training. */
+	ret = dw_pcie_check_initial_speed(pci);
+	if (ret)
+		goto err_disable;
+
 	val |= SPEED_CHANGE;
 	dw_pcie_writel_dbi(pci, LINK_WIDTH_SPEED_CTRL, val);
 
@@ -1196,6 +1211,10 @@ int dw_pcie_setup_rc(struct dw_pcie_rp *pp)
 	}
 
 	return 0;
+
+err_disable:
+	dw_pcie_dbi_ro_wr_dis(pci);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(dw_pcie_setup_rc);
 
@@ -1329,7 +1348,9 @@ int dw_pcie_resume_noirq(struct dw_pcie *pci)
 		}
 	}
 
-	dw_pcie_setup_rc(&pci->pp);
+	ret = dw_pcie_setup_rc(&pci->pp);
+	if (ret && pci->initial_link_speed)
+		goto err_deinit;
 
 	ret = dw_pcie_start_link(pci);
 	if (ret)

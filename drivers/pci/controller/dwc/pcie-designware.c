@@ -843,12 +843,50 @@ void dw_pcie_upconfig_setup(struct dw_pcie *pci)
 }
 EXPORT_SYMBOL_GPL(dw_pcie_upconfig_setup);
 
-static void dw_pcie_link_set_max_speed(struct dw_pcie *pci)
+int dw_pcie_check_initial_speed(struct dw_pcie *pci)
+{
+	u16 ctrl2, status;
+	u8 offset;
+	u32 cap;
+
+	if (!pci->initial_link_speed)
+		return 0;
+
+	offset = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
+	if (!offset)
+		return -EIO;
+
+	cap = dw_pcie_readl_dbi(pci, offset + PCI_EXP_LNKCAP);
+	ctrl2 = dw_pcie_readw_dbi(pci, offset + PCI_EXP_LNKCTL2);
+	status = dw_pcie_readw_dbi(pci, offset + PCI_EXP_LNKSTA);
+	if (FIELD_GET(PCI_EXP_LNKCAP_SLS, cap) != (u32)pci->max_link_speed ||
+	    FIELD_GET(PCI_EXP_LNKCTL2_TLS, ctrl2) != pci->initial_link_speed ||
+	    status & (PCI_EXP_LNKSTA_DLLLA | PCI_EXP_LNKSTA_LT))
+		return -EIO;
+
+	return 0;
+}
+
+static int dw_pcie_link_set_max_speed(struct dw_pcie *pci)
 {
 	u32 cap, ctrl2;
 	enum pci_bus_speed link_speed;
 	u8 offset = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
-	u16 ctrl2_speed;
+	u16 ctrl2_speed, status;
+	u8 initial = pci->initial_link_speed;
+
+	if (initial) {
+		if (!offset || pci->max_link_speed < initial ||
+		    pci->max_link_speed > PCI_EXP_LNKCAP_SLS_64_0GB)
+			return -EINVAL;
+
+		/* The platform must keep the LTSSM disabled throughout setup. */
+		status = dw_pcie_readw_dbi(pci, offset + PCI_EXP_LNKSTA);
+		if (status == 0xffff)
+			return -EIO;
+		if (status & (PCI_EXP_LNKSTA_DLLLA | PCI_EXP_LNKSTA_LT))
+			return -EBUSY;
+	}
 
 	cap = dw_pcie_readl_dbi(pci, offset + PCI_EXP_LNKCAP);
 
@@ -859,10 +897,19 @@ static void dw_pcie_link_set_max_speed(struct dw_pcie *pci)
 	 */
 	if (pci->max_link_speed < 1) {
 		pci->max_link_speed = FIELD_GET(PCI_EXP_LNKCAP_SLS, cap);
-		return;
+		return 0;
 	}
 
-	ctrl2 = dw_pcie_readl_dbi(pci, offset + PCI_EXP_LNKCTL2);
+	if (initial) {
+		if (FIELD_GET(PCI_EXP_LNKCAP_SLS, cap) < (u32)pci->max_link_speed ||
+		    FIELD_GET(PCI_EXP_LNKCAP_SLS, cap) > PCI_EXP_LNKCAP_SLS_64_0GB)
+			return -EIO;
+		ctrl2 = dw_pcie_readw_dbi(pci, offset + PCI_EXP_LNKCTL2);
+		if (ctrl2 == 0xffff)
+			return -EIO;
+	} else {
+		ctrl2 = dw_pcie_readl_dbi(pci, offset + PCI_EXP_LNKCTL2);
+	}
 	ctrl2 &= ~PCI_EXP_LNKCTL2_TLS;
 
 	link_speed = pcie_get_link_speed(pci->max_link_speed);
@@ -873,11 +920,15 @@ static void dw_pcie_link_set_max_speed(struct dw_pcie *pci)
 		ctrl2 &= ~PCI_EXP_LNKCTL2_HASD;
 	}
 
-	dw_pcie_writel_dbi(pci, offset + PCI_EXP_LNKCTL2, ctrl2 | ctrl2_speed);
+	if (initial)
+		dw_pcie_writew_dbi(pci, offset + PCI_EXP_LNKCTL2, ctrl2 | initial);
+	else
+		dw_pcie_writel_dbi(pci, offset + PCI_EXP_LNKCTL2, ctrl2 | ctrl2_speed);
 
 	cap &= ~((u32)PCI_EXP_LNKCAP_SLS);
 	dw_pcie_writel_dbi(pci, offset + PCI_EXP_LNKCAP, cap | ctrl2_speed);
 
+	return dw_pcie_check_initial_speed(pci);
 }
 
 int dw_pcie_link_get_max_link_width(struct dw_pcie *pci)
@@ -888,13 +939,13 @@ int dw_pcie_link_get_max_link_width(struct dw_pcie *pci)
 	return FIELD_GET(PCI_EXP_LNKCAP_MLW, lnkcap);
 }
 
-static void dw_pcie_link_set_max_link_width(struct dw_pcie *pci, u32 num_lanes)
+static int dw_pcie_link_set_max_link_width(struct dw_pcie *pci, u32 num_lanes)
 {
 	u32 lnkcap, lwsc, plc;
 	u8 cap;
 
 	if (!num_lanes)
-		return;
+		return 0;
 
 	/* Set the number of lanes */
 	plc = dw_pcie_readl_dbi(pci, PORT_LINK_CTRL);
@@ -903,6 +954,12 @@ static void dw_pcie_link_set_max_link_width(struct dw_pcie *pci, u32 num_lanes)
 
 	/* Set link width speed control register */
 	lwsc = dw_pcie_readl_dbi(pci, LINK_WIDTH_SPEED_CTRL);
+	if (pci->initial_link_speed) {
+		if (lwsc == 0xffffffff)
+			return -EIO;
+		/* Do not replay a speed request before the final checks. */
+		lwsc &= ~SPEED_CHANGE;
+	}
 	lwsc &= ~LINK_WIDTH_MASK;
 	lwsc |= LINK_WIDTH_1_LANES;
 	switch (num_lanes) {
@@ -923,15 +980,21 @@ static void dw_pcie_link_set_max_link_width(struct dw_pcie *pci, u32 num_lanes)
 		break;
 	default:
 		dev_err(pci->dev, "num-lanes %u: invalid value\n", num_lanes);
-		return;
+		return pci->initial_link_speed ? -EINVAL : 0;
 	}
 	dw_pcie_writel_dbi(pci, PORT_LINK_CTRL, plc);
 	dw_pcie_writel_dbi(pci, LINK_WIDTH_SPEED_CTRL, lwsc);
 
 	cap = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
+	if (pci->initial_link_speed && !cap)
+		return -EIO;
 	lnkcap = dw_pcie_readl_dbi(pci, cap + PCI_EXP_LNKCAP);
+	if (pci->initial_link_speed && lnkcap == 0xffffffff)
+		return -EIO;
 	FIELD_MODIFY(PCI_EXP_LNKCAP_MLW, &lnkcap, num_lanes);
 	dw_pcie_writel_dbi(pci, cap + PCI_EXP_LNKCAP, lnkcap);
+
+	return 0;
 }
 
 void dw_pcie_iatu_detect(struct dw_pcie *pci)
@@ -1269,11 +1332,14 @@ void dw_pcie_program_t_power_on(struct dw_pcie *pci, u32 t_power_on)
 	dw_pcie_dbi_ro_wr_dis(pci);
 }
 
-void dw_pcie_setup(struct dw_pcie *pci)
+int dw_pcie_setup(struct dw_pcie *pci)
 {
 	u32 val;
+	int ret;
 
-	dw_pcie_link_set_max_speed(pci);
+	ret = dw_pcie_link_set_max_speed(pci);
+	if (ret)
+		return ret;
 
 	/* Configure Gen1 N_FTS */
 	if (pci->n_fts[0]) {
@@ -1287,6 +1353,11 @@ void dw_pcie_setup(struct dw_pcie *pci)
 	/* Configure Gen2+ N_FTS */
 	if (pci->n_fts[1]) {
 		val = dw_pcie_readl_dbi(pci, LINK_WIDTH_SPEED_CTRL);
+		if (pci->initial_link_speed) {
+			if (val == 0xffffffff)
+				return -EIO;
+			val &= ~SPEED_CHANGE;
+		}
 		val &= ~N_FTS_MASK;
 		val |= pci->n_fts[1];
 		dw_pcie_writel_dbi(pci, LINK_WIDTH_SPEED_CTRL, val);
@@ -1304,7 +1375,7 @@ void dw_pcie_setup(struct dw_pcie *pci)
 	val |= PORT_LINK_CTRL_DLE;
 	dw_pcie_writel_dbi(pci, PORT_LINK_CTRL, val);
 
-	dw_pcie_link_set_max_link_width(pci, pci->num_lanes);
+	return dw_pcie_link_set_max_link_width(pci, pci->num_lanes);
 }
 
 resource_size_t dw_pcie_parent_bus_offset(struct dw_pcie *pci,
