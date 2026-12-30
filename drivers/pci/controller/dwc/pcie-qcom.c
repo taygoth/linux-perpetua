@@ -461,6 +461,11 @@ static void qcom_bw_release(struct qcom_bw_slot *slot)
 	slot->saved = 0;
 }
 
+static void qcom_bw_cleanup(void *data)
+{
+	qcom_bw_release(data);
+}
+
 struct qcom_pcie {
 	struct dw_pcie *pci;
 	void __iomem *parf;			/* DT parf */
@@ -3072,8 +3077,31 @@ static int qcom_pcie_probe(struct platform_device *pdev)
 		goto err_pm_runtime_put;
 	}
 
-	/* Without CESTA the link is only not held through suspend */
+	/*
+	 * The Gen3 infiniti RC0 must never fall back to an unmanaged or ICC-only host.
+	 */
+	if (pcie_cfg == &cfg_kaanapali && of_machine_is_compatible("oneplus,infiniti") &&
+	    of_get_pci_domain_nr(dev->of_node) == 0 &&
+	    of_pci_get_max_link_speed(dev->of_node) == 3) {
+		u32 lanes;
+
+		if (of_property_read_u32(dev->of_node, "num-lanes", &lanes) || lanes != 2 ||
+		    of_property_read_bool(dev->of_node, "qcom,drv-supported")) {
+			ret = -EOPNOTSUPP;
+			goto err_pm_runtime_put;
+		}
+		ret = devm_add_action_or_reset(dev, qcom_bw_cleanup, &pcie->slot);
+		if (ret)
+			goto err_pm_runtime_put;
+		pcie->managed = true;
+		pci->initial_link_speed = 2;
+	}
+
 	ret = qcom_cesta_probe(pdev, pcie);
+	if (pcie->managed && (ret || !pcie->cesta)) {
+		ret = ret ?: -EOPNOTSUPP;
+		goto err_pm_runtime_put;
+	}
 	if (ret == -EPROBE_DEFER)
 		goto err_pm_runtime_put;
 	if (ret && ret != -EOPNOTSUPP)
@@ -3973,6 +4001,19 @@ static int qcom_pcie_change_link_speed(struct pci_dev *port, struct pci_dev *ep,
 	return qcom_pcie_set_link_vote(pcie, target, requested_width, true);
 }
 
+/* Consume the successful poll sample, not a second LNKSTA read. */
+static bool qcom_bw_limited(struct qcom_pcie *pcie, u16 status)
+{
+	struct qcom_cesta *cesta = pcie->cesta;
+	u16 ctl;
+
+	if (!pcie->slot.ep || cesta->perf != CRM_PERF_GEN(2) ||
+	    qcom_cesta_confirm(pcie))
+		return false;
+	ctl = readw(pcie->pci->dbi_base + cesta->lnksta - PCI_EXP_LNKSTA + PCI_EXP_LNKCTL2);
+	return qcom_bw_sample(status, FIELD_GET(PCI_EXP_LNKCTL2_TLS, ctl), 2);
+}
+
 /* Restore only the resources that entry attempted to release. */
 static int qcom_cesta_reclaim(struct qcom_pcie *pcie, bool abort)
 {
@@ -4044,9 +4085,17 @@ static int qcom_cesta_reclaim(struct qcom_pcie *pcie, bool abort)
 	ret = qcom_cesta_wait_link(pcie, &status);
 	if (ret)
 		goto fail;
-	ret = qcom_pcie_vote_from_status(pcie, status);
-	if (ret)
-		goto fail;
+	if (pcie->managed) {
+		if (!qcom_bw_limited(pcie, status))
+			return qcom_cesta_mark_broken(pcie, -EIO);
+		ret = qcom_bw_set_opp(pcie, CRM_PERF_GEN(2));
+		if (ret)
+			goto fail;
+	} else {
+		ret = qcom_pcie_vote_from_status(pcie, status);
+		if (ret)
+			goto fail;
+	}
 	ret = qcom_cesta_unblock(pcie);
 	if (ret)
 		goto fail;
@@ -4062,11 +4111,14 @@ static int qcom_cesta_suspend(struct qcom_pcie *pcie)
 	struct qcom_cesta *cesta = pcie->cesta;
 	struct device *dev = pcie->pci->dev;
 	enum crm_stage stage;
+	u16 status;
 	int ret, err;
 
-	ret = qcom_cesta_wait_link(pcie, NULL);
+	ret = qcom_cesta_wait_link(pcie, pcie->managed ? &status : NULL);
 	if (ret)
 		goto fail;
+	if (pcie->managed && !qcom_bw_limited(pcie, status))
+		return qcom_cesta_mark_broken(pcie, -EIO);
 	ret = qcom_cesta_notify(pcie, PHY_PCIE_CESTA_PREPARE);
 	if (ret) {
 		err = qcom_cesta_unblock(pcie);
@@ -4105,6 +4157,9 @@ static int qcom_cesta_suspend(struct qcom_pcie *pcie)
 	if (pcie->use_pm_opp) {
 		cesta->opp_off = true;
 		ret = dev_pm_opp_set_opp(dev, NULL);
+		/* A partial release may leave a cached OPP with no MEM vote. */
+		if (ret && pcie->managed)
+			goto fail;
 		if (ret)
 			goto abort;
 	}
@@ -4113,7 +4168,7 @@ static int qcom_cesta_suspend(struct qcom_pcie *pcie)
 
 entry_error:
 	/* Never counter-vote a switch that could still complete. */
-	if (stage != CRM_PRECHECK)
+	if (pcie->managed || stage != CRM_PRECHECK)
 		goto fail;
 abort:
 	err = qcom_cesta_reclaim(pcie, true);
@@ -4125,6 +4180,8 @@ fail:
 }
 
 struct qcom_pcie_ep_scan {
+	struct pci_dev *expected;
+	bool owner;
 	bool kept;
 	bool dropped;
 };
@@ -4135,6 +4192,8 @@ static int qcom_pcie_ep_scan_one(struct pci_dev *pdev, void *data)
 
 	if (pci_is_bridge(pdev))
 		return 0;
+	if (pdev == scan->expected && pdev->current_state == PCI_D0 && pdev->dev.driver)
+		scan->owner = true;
 
 	/*
 	 * Outside s2idle the PCI core has already marked an endpoint that was
@@ -4196,12 +4255,17 @@ static int qcom_cesta_begin(struct qcom_pcie *pcie)
  */
 static int qcom_cesta_suspend_noirq(struct qcom_pcie *pcie)
 {
-	struct qcom_pcie_ep_scan scan = {};
+	struct qcom_pcie_ep_scan scan = { .expected = pcie->slot.ep };
 	struct qcom_cesta *cesta = pcie->cesta;
 	int ret;
 
 	if (cesta->broken)
 		return -EIO;
+	if (pcie->managed && (!pcie->speed_suspended || !pcie->speed_ready ||
+			      !pcie->slot.ep || !cesta->running || cesta->released ||
+			      cesta->return_pending || cesta->start_pending ||
+			      cesta->off_pending || cesta->held || cesta->child))
+		return -EBUSY;
 	if (cesta->return_pending) {
 		ret = qcom_cesta_take_core(pcie);
 		if (ret)
@@ -4209,6 +4273,8 @@ static int qcom_cesta_suspend_noirq(struct qcom_pcie *pcie)
 	}
 
 	pci_walk_bus(pcie->pci->pp.bridge->bus, qcom_pcie_ep_scan_one, &scan);
+	if (pcie->managed && !scan.owner)
+		return -EBUSY;
 	if (!scan.kept) {
 		if (!cesta->running)
 			return 1;
@@ -4235,6 +4301,13 @@ static int qcom_cesta_suspend_noirq(struct qcom_pcie *pcie)
 	ret = qcom_cesta_link(pcie);
 	if (ret <= 0)
 		return qcom_cesta_mark_broken(pcie, ret ?: -ENOLINK);
+	if (pcie->managed) {
+		u16 status;
+
+		ret = qcom_cesta_wait_link(pcie, &status);
+		if (ret || !qcom_bw_limited(pcie, status))
+			return qcom_cesta_mark_broken(pcie, ret ?: -EIO);
+	}
 	ret = qcom_cesta_begin(pcie);
 	if (ret)
 		return qcom_cesta_mark_broken(pcie, ret);
@@ -4249,6 +4322,10 @@ static int qcom_pcie_suspend(struct device *dev)
 	/* Drain retrains before noirq handoff; never nest pci_walk_bus(). */
 	if (pcie && pcie->pci->pp.bridge->change_link_speed) {
 		guard(mutex)(&pcie->reset_lock);
+
+		if (pcie->managed && (!pcie->slot.ep || pcie->slot.failed ||
+				      pcie->cesta->broken || !pcie->speed_ready))
+			return -EBUSY;
 		pcie->speed_suspended = true;
 	}
 
@@ -4368,6 +4445,8 @@ static int qcom_pcie_resume_noirq(struct device *dev)
 		return -EIO;
 	if (pcie->cesta && pcie->cesta->held)
 		return qcom_cesta_reclaim(pcie, false);
+	if (pcie->managed)
+		return qcom_cesta_mark_broken(pcie, -EIO);
 
 	if (pcie->drv_active)
 		return qcom_pcie_drv_resume(pcie);
