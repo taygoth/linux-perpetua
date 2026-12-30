@@ -630,6 +630,7 @@ EXPORT_SYMBOL_GPL(mhi_bw_ready);
 static void mhi_bw_discard(struct mhi_bw_state *bw)
 {
 	bw->paused = true;
+	bw->ready = false;
 	bw->db = NULL;
 	bw->retries = 0;
 	bw->pending = false;
@@ -688,15 +689,17 @@ void mhi_bw_stop(struct mhi_controller *mhi_cntrl)
 EXPORT_SYMBOL_GPL(mhi_bw_stop);
 
 /* Called with bw.lock held. A closed gate also protects freed contexts. */
-static bool mhi_bw_has_event(struct mhi_controller *mhi_cntrl)
+int mhi_bw_ring_state(struct mhi_controller *mhi_cntrl)
 {
 	struct mhi_event *event = mhi_cntrl->bw.event;
 	struct mhi_event_ctxt *ctxt = &mhi_cntrl->mhi_ctxt->er_ctxt[event->er_index];
 	struct mhi_ring *ring = &event->ring;
 	dma_addr_t rp = le64_to_cpu(READ_ONCE(ctxt->rp));
 
-	if (!is_valid_ring_ptr(ring, rp))
-		return false;
+	if (!is_valid_ring_ptr(ring, rp)) {
+		dev_err_ratelimited(&mhi_cntrl->mhi_dev->dev, "Invalid BW event ring RP\n");
+		return -EIO;
+	}
 	return ring->rp != mhi_to_virtual(ring, rp);
 }
 
@@ -706,12 +709,146 @@ void mhi_bw_kick(struct mhi_controller *mhi_cntrl)
 	unsigned long flags;
 
 	spin_lock_irqsave(&bw->lock, flags);
-	if (bw->db && !bw->paused && (bw->pending || mhi_bw_has_event(mhi_cntrl))) {
+	if (bw->db && !bw->paused && (bw->pending || mhi_bw_ring_state(mhi_cntrl) > 0)) {
 		bw->work_epoch = bw->epoch;
 		schedule_delayed_work(&bw->work, 0);
 	}
 	spin_unlock_irqrestore(&bw->lock, flags);
 }
+
+static bool mhi_bw_in_mission(struct mhi_controller *c)
+{
+	return MHI_IN_MISSION_MODE(c->ee) &&
+	       ((c->pm_state == MHI_PM_M0 && c->dev_state == MHI_STATE_M0) ||
+		(c->pm_state == MHI_PM_M2 && c->dev_state == MHI_STATE_M2));
+}
+
+static void mhi_bw_enable_locked(struct mhi_bw_state *bw, bool allow_scale)
+{
+	bw->allow_scale = allow_scale;
+	bw->retries = 0;
+	bw->paused = false;
+}
+
+/* Caller holds pm_lock then bw.lock. No device access, including in M2. */
+static int mhi_bw_check(struct mhi_controller *c, u64 expected, bool require_db)
+{
+	struct mhi_bw_state *bw = &c->bw;
+
+	if (bw->blocked)
+		return -ENOTRECOVERABLE;
+	if (!bw->ready || bw->epoch != expected)
+		return -ESTALE;
+	if (require_db && !bw->db)
+		return -ENODEV;
+	if (!mhi_bw_in_mission(c))
+		return -EIO;
+
+	return 0;
+}
+
+int mhi_bw_session(struct mhi_controller *c, u64 *epoch, bool *has_db)
+{
+	struct mhi_bw_state *bw = &c->bw;
+	unsigned long flags;
+	int ret;
+
+	read_lock_bh(&c->pm_lock);
+	spin_lock_irqsave(&bw->lock, flags);
+	/* Fatal link loss also invalidates BW; do not report it as stale. */
+	if (MHI_PM_IN_FATAL_STATE(c->pm_state))
+		ret = -ENOTRECOVERABLE;
+	else
+		ret = mhi_bw_check(c, bw->epoch, false);
+	if (!ret) {
+		*epoch = bw->epoch;
+		*has_db = !!bw->db;
+	}
+	spin_unlock_irqrestore(&bw->lock, flags);
+	read_unlock_bh(&c->pm_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mhi_bw_session);
+
+/* Identity only; also usable in M3_FAST. This does not authorize MMIO. */
+bool mhi_bw_session_valid(struct mhi_controller *c, u64 expected)
+{
+	struct mhi_bw_state *bw = &c->bw;
+	unsigned long flags;
+	bool valid;
+
+	spin_lock_irqsave(&bw->lock, flags);
+	valid = !bw->blocked && bw->ready && bw->epoch == expected;
+	spin_unlock_irqrestore(&bw->lock, flags);
+	return valid;
+}
+EXPORT_SYMBOL_GPL(mhi_bw_session_valid);
+
+int mhi_bw_pause_session(struct mhi_controller *c, u64 expected, bool require_db)
+{
+	struct mhi_bw_state *bw = &c->bw;
+	unsigned long flags;
+	int ret;
+
+	mutex_lock(&bw->mutex);
+	read_lock_bh(&c->pm_lock);
+	spin_lock_irqsave(&bw->lock, flags);
+	ret = mhi_bw_check(c, expected, require_db);
+	if (!ret)
+		bw->paused = true;
+	spin_unlock_irqrestore(&bw->lock, flags);
+	read_unlock_bh(&c->pm_lock);
+	if (ret)
+		goto out;
+
+	wake_up_all(&bw->wait);
+	cancel_delayed_work_sync(&bw->work);
+	read_lock_bh(&c->pm_lock);
+	spin_lock_irqsave(&bw->lock, flags);
+	ret = mhi_bw_check(c, expected, require_db);
+	if (!ret && bw->db) {
+		/* Never consume here. A later DMA publication waits for open. */
+		ret = mhi_bw_ring_state(c);
+		if (ret > 0 || (!ret && bw->pending)) {
+			bw->paused = false;
+			bw->retries = 0;
+			ret = -EBUSY;
+		}
+	}
+	spin_unlock_irqrestore(&bw->lock, flags);
+	read_unlock_bh(&c->pm_lock);
+	if (ret == -EBUSY)
+		mhi_bw_kick(c);
+out:
+	mutex_unlock(&bw->mutex);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mhi_bw_pause_session);
+
+int mhi_bw_open_session(struct mhi_controller *c, u64 expected, bool allow_scale)
+{
+	struct mhi_bw_state *bw = &c->bw;
+	unsigned long flags;
+	int ret;
+
+	mutex_lock(&bw->mutex);
+	read_lock_bh(&c->pm_lock);
+	spin_lock_irqsave(&bw->lock, flags);
+	ret = mhi_bw_check(c, expected, allow_scale);
+	if (!ret && bw->db) {
+		if (!bw->event || mhi_bw_ring_state(c) < 0)
+			ret = -EIO;
+		else
+			mhi_bw_enable_locked(bw, allow_scale);
+	}
+	spin_unlock_irqrestore(&bw->lock, flags);
+	read_unlock_bh(&c->pm_lock);
+	if (!ret)
+		mhi_bw_kick(c);
+	mutex_unlock(&bw->mutex);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mhi_bw_open_session);
 
 bool mhi_bw_resume(struct mhi_controller *mhi_cntrl, bool allow_scale)
 {
@@ -727,14 +864,10 @@ bool mhi_bw_resume(struct mhi_controller *mhi_cntrl, bool allow_scale)
 	mutex_lock(&bw->mutex);
 	read_lock_bh(&mhi_cntrl->pm_lock);
 	spin_lock_irqsave(&bw->lock, flags);
-	if (!bw->db || bw->epoch != epoch || !MHI_IN_MISSION_MODE(mhi_cntrl->ee) ||
-	    !((mhi_cntrl->pm_state == MHI_PM_M0 && mhi_cntrl->dev_state == MHI_STATE_M0) ||
-	      (mhi_cntrl->pm_state == MHI_PM_M2 && mhi_cntrl->dev_state == MHI_STATE_M2)))
+	if (!bw->db || bw->epoch != epoch || !mhi_bw_in_mission(mhi_cntrl))
 		goto out;
 
-	bw->allow_scale = allow_scale;
-	bw->retries = 0;
-	bw->paused = false;
+	mhi_bw_enable_locked(bw, allow_scale);
 	ok = true;
 out:
 	spin_unlock_irqrestore(&bw->lock, flags);
@@ -774,7 +907,7 @@ static bool mhi_bw_process(struct mhi_controller *mhi_cntrl, u64 epoch)
 		goto out;
 	if (bw->pending)
 		goto reply;
-	if (!mhi_bw_has_event(mhi_cntrl))
+	if (mhi_bw_ring_state(mhi_cntrl) <= 0)
 		goto out;
 
 	/* Device publishes the TRE before updating the context RP. */
@@ -814,7 +947,7 @@ static bool mhi_bw_process(struct mhi_controller *mhi_cntrl, u64 epoch)
 reply:
 	mhi_write_reg(mhi_cntrl, bw->db, 0, bw->response);
 	bw->pending = false;
-	more = mhi_bw_has_event(mhi_cntrl);
+	more = mhi_bw_ring_state(mhi_cntrl) > 0;
 out:
 	spin_unlock_irqrestore(&bw->lock, flags);
 	read_unlock_bh(&mhi_cntrl->pm_lock);
@@ -851,7 +984,7 @@ void mhi_bw_worker(struct work_struct *work)
 	if (!bw->db || bw->paused || epoch != bw->epoch ||
 	    !MHI_IN_MISSION_MODE(mhi_cntrl->ee) ||
 	    (mhi_cntrl->pm_state != MHI_PM_M0 && mhi_cntrl->pm_state != MHI_PM_M2) ||
-	    (!bw->pending && !mhi_bw_has_event(mhi_cntrl))) {
+	    (!bw->pending && mhi_bw_ring_state(mhi_cntrl) <= 0)) {
 		spin_unlock_irqrestore(&bw->lock, flags);
 		read_unlock_bh(&mhi_cntrl->pm_lock);
 		return;

@@ -262,6 +262,12 @@ int mhi_ready_state_transition(struct mhi_controller *mhi_cntrl)
 		spin_unlock_irq(&mhi_event->lock);
 	}
 
+	/* Publish the session only after resetting the event ring pointers. */
+	spin_lock_irq(&mhi_cntrl->bw.lock);
+	if (!mhi_cntrl->bw.blocked && mhi_cntrl->bw.epoch == bw_epoch)
+		mhi_cntrl->bw.ready = true;
+	spin_unlock_irq(&mhi_cntrl->bw.lock);
+
 	/* Set MHI to M0 state */
 	mhi_set_mhi_state(mhi_cntrl, MHI_STATE_M0);
 	read_unlock_bh(&mhi_cntrl->pm_lock);

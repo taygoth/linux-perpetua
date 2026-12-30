@@ -329,6 +329,7 @@ void mhi_free_bhie_table(struct mhi_controller *mhi_cntrl,
 void mhi_bw_worker(struct work_struct *work);
 void mhi_bw_kick(struct mhi_controller *mhi_cntrl);
 void mhi_bw_invalidate(struct mhi_controller *mhi_cntrl);
+int mhi_bw_ring_state(struct mhi_controller *mhi_cntrl);
 
 /* Power management APIs */
 enum mhi_pm_state __must_check mhi_tryset_pm_state(

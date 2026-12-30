@@ -325,6 +325,7 @@ struct mhi_bw_state {
 	u32 response;
 	bool pending;
 	bool paused;
+	bool ready; /* READY completed, even without a BW doorbell */
 };
 
 /**
@@ -785,6 +786,12 @@ bool mhi_bw_resume(struct mhi_controller *mhi_cntrl, bool allow_scale);
 /* Discard this generation and drain; only READY can prepare another. */
 void mhi_bw_stop(struct mhi_controller *mhi_cntrl);
 
+/* Session tokens are scoped to one registered controller. */
+int mhi_bw_session(struct mhi_controller *c, u64 *epoch, bool *has_db);
+bool mhi_bw_session_valid(struct mhi_controller *c, u64 expected);
+/* Sleepable. On -EBUSY the same session has already been reopened. */
+int mhi_bw_pause_session(struct mhi_controller *c, u64 expected, bool require_db);
+int mhi_bw_open_session(struct mhi_controller *c, u64 expected, bool allow_scale);
 /* Non-sleeping terminal fence. Never call from a register callback. */
 void mhi_bw_block_io(struct mhi_controller *c);
 
