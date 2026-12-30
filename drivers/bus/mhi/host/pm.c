@@ -295,7 +295,6 @@ int mhi_pm_m0_transition(struct mhi_controller *mhi_cntrl)
 		dev_err(dev, "Unable to transition to M0 state\n");
 		return -EIO;
 	}
-	mhi_cntrl->M0++;
 
 	/* Wake up the device */
 	read_lock_bh(&mhi_cntrl->pm_lock);
@@ -344,6 +343,8 @@ int mhi_pm_m0_transition(struct mhi_controller *mhi_cntrl)
 	}
 
 	mhi_cntrl->wake_put(mhi_cntrl, false);
+	/* Publish completion only after servicing the forced wake. */
+	WRITE_ONCE(mhi_cntrl->M0, mhi_cntrl->M0 + 1);
 	read_unlock_bh(&mhi_cntrl->pm_lock);
 	wake_up_all(&mhi_cntrl->state_event);
 	wake_up_all(&mhi_cntrl->bw.wait);
@@ -1079,6 +1080,213 @@ EXPORT_SYMBOL_GPL(mhi_pm_resume_force);
 
 /* How long to wait for the device to enter M2 by itself */
 #define MHI_FAST_SUSPEND_M2_TIMEOUT_MS	25
+
+/* The caller holds pm_lock followed by bw.lock. An epoch is not a device pin. */
+static int mhi_fast_check(struct mhi_controller *c, u64 expected, bool entering)
+{
+	struct mhi_bw_state *bw = &c->bw;
+
+	if (bw->blocked)
+		return -ENOTRECOVERABLE;
+	if (!bw->ready || bw->epoch != expected)
+		return -ESTALE;
+	if (MHI_PM_IN_ERROR_STATE(c->pm_state) || c->pm_state == MHI_PM_DISABLE ||
+	    !bw->paused || !MHI_IN_MISSION_MODE(c->ee) || !c->mhi_ctxt ||
+	    !c->mhi_event || c->mhi_event->data_type != MHI_ER_CTRL ||
+	    c->mhi_event->cl_manage || c->mhi_event->offload_ev)
+		return -EIO;
+	if (bw->pending || (bw->db && !bw->event))
+		return -EIO;
+	if (entering && c->pm_state != MHI_PM_M0 && c->pm_state != MHI_PM_M2)
+		return -EIO;
+	if (bw->db) {
+		int unread = mhi_bw_ring_state(c);
+
+		if (unread < 0)
+			return unread;
+		/* Once committed, defer new work until the owner opens BW. */
+		if (unread && entering)
+			return -EAGAIN;
+	}
+
+	return 0;
+}
+
+/* Only before PCI handoff or after RESTORE. This sample is not a DMA fence. */
+static int mhi_fast_sample(struct mhi_controller *c, bool resume, bool *crash)
+{
+	enum mhi_state state;
+	enum mhi_ee_type ee;
+	u32 status;
+
+	if (!MHI_REG_ACCESS_VALID(c->pm_state) ||
+	    mhi_read_reg(c, c->regs, MHISTATUS, &status) || status == U32_MAX)
+		return -ENOTRECOVERABLE;
+
+	state = FIELD_GET(MHISTATUS_MHISTATE_MASK, status);
+	if ((status & MHISTATUS_SYSERR_MASK) || state == MHI_STATE_SYS_ERR) {
+		*crash = true;
+		return -ENOTRECOVERABLE;
+	}
+	/* On resume, let CTRL service M1; only M0 completion proves progress. */
+	if (state != MHI_STATE_M2 && state != MHI_STATE_M0 && state != MHI_STATE_M1)
+		return -ENOTRECOVERABLE;
+
+	ee = mhi_get_exec_env(c);
+	if (ee != c->ee) {
+		*crash = ee == MHI_EE_RDDM;
+		return -ENOTRECOVERABLE;
+	}
+	return !resume && state != MHI_STATE_M2 ? -EBUSY : 0;
+}
+
+static int mhi_fast_transition(struct mhi_controller *c, u64 expected, bool resume,
+			       bool *crash)
+{
+	int ret;
+
+	write_lock_irq(&c->pm_lock);
+	spin_lock(&c->bw.lock);
+	ret = mhi_fast_check(c, expected, !resume);
+	if (ret)
+		goto out;
+
+	if (resume) {
+		if (c->pm_state != MHI_PM_M3 || c->dev_state != MHI_STATE_M3_FAST) {
+			ret = -EIO;
+			goto out;
+		}
+
+		/* The PCI owner has reclaimed and restored the link. */
+		c->pm_state = MHI_PM_M2;
+		c->dev_state = MHI_STATE_M2;
+		ret = mhi_fast_sample(c, true, crash);
+		if (ret) {
+			/* Do not publish a usable M2 on a failed sample. */
+			c->pm_state = MHI_PM_M3;
+			c->dev_state = MHI_STATE_M3_FAST;
+			goto out;
+		}
+		c->wake_get(c, true);
+		c->wake_put(c, true);
+	} else if (c->pm_state == MHI_PM_M3) {
+		ret = -EIO;
+	} else if (c->wake_set || atomic_read(&c->dev_wake) ||
+		   atomic_read(&c->pending_pkts) || c->pm_state != MHI_PM_M2 ||
+		   c->dev_state != MHI_STATE_M2) {
+		ret = -EBUSY;
+	} else {
+		ret = mhi_fast_sample(c, false, crash);
+		if (ret)
+			goto out;
+		/* Last host observation before commit; DMA can still race us. */
+		ret = mhi_fast_check(c, expected, true);
+		if (ret)
+			goto out;
+		if (mhi_tryset_pm_state(c, MHI_PM_M0) != MHI_PM_M0 ||
+		    mhi_tryset_pm_state(c, MHI_PM_M3_ENTER) != MHI_PM_M3_ENTER ||
+		    mhi_tryset_pm_state(c, MHI_PM_M3) != MHI_PM_M3) {
+			ret = -EIO;
+			goto out;
+		}
+		c->dev_state = MHI_STATE_M3_FAST;
+	}
+out:
+	spin_unlock(&c->bw.lock);
+	write_unlock_irq(&c->pm_lock);
+	return ret;
+}
+
+static int mhi_fast_session(struct mhi_controller *c, u64 expected, bool resume)
+{
+	struct mhi_chan *itr, *tmp;
+	bool crash = false;
+	u32 m0;
+	int ret, check;
+
+	write_lock_irq(&c->pm_lock);
+	spin_lock(&c->bw.lock);
+	ret = mhi_fast_check(c, expected, !resume);
+	spin_unlock(&c->bw.lock);
+	write_unlock_irq(&c->pm_lock);
+	if (ret)
+		return ret;
+
+	if (!resume)
+		wait_event_timeout(c->state_event, c->dev_state == MHI_STATE_M2 ||
+				   MHI_PM_IN_ERROR_STATE(c->pm_state),
+				   msecs_to_jiffies(MHI_FAST_SUSPEND_M2_TIMEOUT_MS));
+
+	tasklet_disable(&c->mhi_event->task);
+	m0 = READ_ONCE(c->M0);
+	ret = mhi_fast_transition(c, expected, resume, &crash);
+	tasklet_enable(&c->mhi_event->task);
+	/* Report a persistent intvec-only crash without replaying MMIO or reset. */
+	if (crash)
+		c->status_cb(c, MHI_CB_SYS_ERROR);
+	if (ret && ret != -EBUSY && ret != -EAGAIN)
+		return ret;
+
+	/* Only the host-owned control ring can be kicked with bw.lock held. */
+	write_lock_irq(&c->pm_lock);
+	spin_lock(&c->bw.lock);
+	check = mhi_fast_check(c, expected, ret != 0);
+	if (!check && ret != -EAGAIN)
+		mhi_irq_handler(0, c->mhi_event);
+	spin_unlock(&c->bw.lock);
+	write_unlock_irq(&c->pm_lock);
+	if (check || ret)
+		return check ?: ret;
+
+	for (int attempt = 0; resume && attempt < 2; attempt++) {
+		bool pending;
+
+		/* M0 may already have returned to M2. A wake write is not an ACK. */
+		wait_event_timeout(c->bw.wait, READ_ONCE(c->M0) != m0 ||
+				   !mhi_bw_session_valid(c, expected),
+				   msecs_to_jiffies(MHI_TIMEOUT_MS / 2));
+		write_lock_irq(&c->pm_lock);
+		spin_lock(&c->bw.lock);
+		ret = mhi_fast_check(c, expected, false);
+		pending = !ret && READ_ONCE(c->M0) == m0;
+		/* Retry CTRL once, not the transition or the wake vote. */
+		if (pending && !attempt)
+			mhi_irq_handler(0, c->mhi_event);
+		spin_unlock(&c->bw.lock);
+		write_unlock_irq(&c->pm_lock);
+		if (ret)
+			return ret;
+		if (!pending)
+			break;
+		if (attempt)
+			return -ETIMEDOUT;
+	}
+
+	list_for_each_entry_safe(itr, tmp, &c->lpm_chans, node) {
+		mutex_lock(&itr->mutex);
+		if (!mhi_bw_session_valid(c, expected)) {
+			mutex_unlock(&itr->mutex);
+			return -ESTALE;
+		}
+		if (itr->mhi_dev)
+			mhi_notify(itr->mhi_dev, resume ? MHI_CB_LPM_EXIT : MHI_CB_LPM_ENTER);
+		mutex_unlock(&itr->mutex);
+	}
+
+	return mhi_bw_session_valid(c, expected) ? 0 : -ESTALE;
+}
+
+int mhi_pm_fast_suspend_session(struct mhi_controller *c, u64 expected)
+{
+	return mhi_fast_session(c, expected, false);
+}
+EXPORT_SYMBOL_GPL(mhi_pm_fast_suspend_session);
+
+int mhi_pm_fast_resume_session(struct mhi_controller *c, u64 expected)
+{
+	return mhi_fast_session(c, expected, true);
+}
+EXPORT_SYMBOL_GPL(mhi_pm_fast_resume_session);
 
 int mhi_pm_fast_suspend(struct mhi_controller *mhi_cntrl)
 {

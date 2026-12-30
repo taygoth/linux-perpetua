@@ -744,6 +744,14 @@ int mhi_pm_fast_suspend(struct mhi_controller *mhi_cntrl);
  */
 int mhi_pm_fast_resume(struct mhi_controller *mhi_cntrl);
 
+/*
+ * Paused mission only. Retry only suspend -EBUSY. A new unread BW TRE
+ * before commit returns -EAGAIN with PM unchanged: unwind and reopen BW.
+ * Later TREs wait for open. Restore PCI access before calling resume.
+ */
+int mhi_pm_fast_suspend_session(struct mhi_controller *c, u64 expected);
+int mhi_pm_fast_resume_session(struct mhi_controller *c, u64 expected);
+
 /**
  * mhi_download_rddm_image - Download ramdump image from device for
  *                           debugging purpose.
