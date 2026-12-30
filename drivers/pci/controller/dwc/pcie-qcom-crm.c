@@ -367,6 +367,47 @@ int crm_hw_check_d0(struct crm_hw *crm, u32 perf)
 	return crm_hw_wait_perf(crm, perf);
 }
 
+/**
+ * crm_hw_change_d0() - Check or switch the running RC0 D0 vote
+ * @crm: resource manager
+ * @from: expected D0 performance level
+ * @to: requested D0 performance level
+ *
+ * The RC must serialize all publishers, exclude outstanding requests and
+ * check domain ownership separately. Only use where live DIRECT updates
+ * are qualified; the EXIT_D0 sequencer signature is not an interlock.
+ *
+ * Return: 0 for verified @to, a recoverable error only for verified @from,
+ * or -ENOTRECOVERABLE if the caller must fence access.
+ */
+int crm_hw_change_d0(struct crm_hw *crm, u32 from, u32 to)
+{
+	struct crm_result result;
+	u32 bank;
+
+	if (IS_ERR_OR_NULL(crm) ||
+	    (from != CRM_PERF_GEN(2) && from != CRM_PERF_GEN(3)))
+		return -ENOTRECOVERABLE;
+
+	bank = readl(crm->base + CRM_CHN_UPDATE);
+	if ((bank != 1 && bank != 2) || crm_hw_check_d0(crm, from) ||
+	    readl(crm->base + CRM_CHN_UPDATE) != bank ||
+	    (readl(crm->base + CRM_CHN_BUSY) & 3) != bank)
+		return -ENOTRECOVERABLE;
+	if (to == from)
+		return 0;
+	if (to != CRM_PERF_GEN(2) && to != CRM_PERF_GEN(3))
+		return -EINVAL;
+
+	if (crm_hw_vote_result(crm, to, to, bank, &result) ||
+	    crm_hw_check_d0(crm, to) ||
+	    readl(crm->base + CRM_CHN_UPDATE) != result.target ||
+	    (readl(crm->base + CRM_CHN_BUSY) & 3) != result.target)
+		return -ENOTRECOVERABLE;
+
+	return 0;
+}
+
 /*
  * RC serializes the entire sequence, including any recovery. Only the
  * final D0 step checks the resulting bank and current performance level.

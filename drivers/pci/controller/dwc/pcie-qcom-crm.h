@@ -46,6 +46,7 @@ int crm_hw_vote_result(struct crm_hw *crm, u32 idle, u32 active, u32 expected,
 int crm_hw_confirm_bank(struct crm_hw *crm, u32 target);
 int crm_hw_wait_perf(struct crm_hw *crm, u32 perf);
 int crm_hw_check_d0(struct crm_hw *crm, u32 perf);
+int crm_hw_change_d0(struct crm_hw *crm, u32 from, u32 to);
 int crm_hw_transition(struct crm_hw *crm, enum crm_step step, u32 perf,
 		      struct crm_result *result);
 #else
@@ -80,6 +81,11 @@ static inline int crm_hw_wait_perf(struct crm_hw *crm, u32 perf)
 static inline int crm_hw_check_d0(struct crm_hw *crm, u32 perf)
 {
 	return -ENODEV;
+}
+
+static inline int crm_hw_change_d0(struct crm_hw *crm, u32 from, u32 to)
+{
+	return -ENOTRECOVERABLE;
 }
 
 static inline int crm_hw_transition(struct crm_hw *crm, enum crm_step step, u32 perf,
