@@ -457,7 +457,8 @@ struct qcom_pcie {
 static const struct qcom_pcie_cfg cfg_kaanapali;
 static int qcom_pcie_change_link_speed(struct pci_dev *port, struct pci_dev *ep,
 				       u16 target, u8 requested_width, bool use_lt,
-				       int (*change)(struct pci_dev *, u16, bool));
+				       int (*change)(struct pci_dev *, u16, u8, bool),
+				       enum pcie_bw_op op, u64 *cookie);
 static bool qcom_pcie_link_speed_ready(struct pci_dev *port);
 static int qcom_pcie_reset_root_port(struct pci_host_bridge *bridge,
 				  struct pci_dev *pdev);
@@ -3533,14 +3534,16 @@ static bool qcom_pcie_link_speed_ready(struct pci_dev *port)
 /* The caller holds the PCI bus read, bandwidth and ASPM locks, in order. */
 static int qcom_pcie_change_link_speed(struct pci_dev *port, struct pci_dev *ep,
 				       u16 target, u8 requested_width, bool use_lt,
-				       int (*change)(struct pci_dev *, u16, bool))
+				       int (*change)(struct pci_dev *, u16, u8, bool),
+				       enum pcie_bw_op op, u64 *cookie)
 {
 	struct pci_host_bridge *bridge = pci_find_host_bridge(port->bus);
 	struct qcom_pcie *pcie = dev_get_drvdata(bridge->dev.parent);
 	struct qcom_cesta *cesta = pcie->cesta;
 	int ret, status;
 
-	if (!ep || pci_upstream_bridge(ep) != port || !target || target > 2)
+	if (op != PCIE_BW_SET || !ep || pci_upstream_bridge(ep) != port ||
+	    !target || target > 2)
 		return -EINVAL;
 
 	guard(mutex)(&pcie->reset_lock);
@@ -3562,7 +3565,7 @@ static int qcom_pcie_change_link_speed(struct pci_dev *port, struct pci_dev *ep,
 	if (ret)
 		return ret;
 
-	ret = change(port, target, use_lt);
+	ret = change(port, target, requested_width, use_lt);
 
 	/* Keep the Gen2 x2 vote unless the new operating point is certain. */
 	status = qcom_pcie_speed_status(port, target, requested_width, true);

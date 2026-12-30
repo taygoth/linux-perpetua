@@ -4605,6 +4605,13 @@ static int pci_pm_reset(struct pci_dev *dev, bool probe)
 	return ret;
 }
 
+/* Immutable host policy, independent of service availability and readiness. */
+bool pcie_bw_managed(struct pci_dev *ep)
+{
+	return ep && pci_find_host_bridge(ep->bus)->bw_managed;
+}
+EXPORT_SYMBOL_GPL(pcie_bw_managed);
+
 int pcie_read_word_checked(struct pci_dev *dev, int reg, u16 *val)
 {
 	int ret = pcie_capability_read_word(dev, reg, val);
@@ -4668,6 +4675,31 @@ static int pcie_wait_for_link_status(struct pci_dev *pdev,
 }
 
 /* A completed LT transition can precede the negotiated speed update. */
+bool pcie_bw_valid(struct pci_dev *port, u16 speed, u8 width)
+{
+	struct pci_host_bridge *host = pci_find_host_bridge(port->bus);
+
+	if (!host->bw_managed)
+		return speed && speed <= 2 && width && width <= 2;
+
+	/* Zero width skips the comparison, not validation of sampled NLW. */
+	return speed && speed <= PCI_EXP_LNKCTL2_TLS_64_0GT &&
+	       speed <= host->bw_max_speed && host->bw_max_width &&
+	       width <= host->bw_max_width &&
+	       (!width || width == PCIE_LNK_X12 ||
+		(width <= PCIE_LNK_X32 && is_power_of_2(width)));
+}
+
+bool pcie_bw_negotiated(struct pci_dev *port, u16 status, u16 target, u8 width)
+{
+	u8 cls = FIELD_GET(PCI_EXP_LNKSTA_CLS, status);
+	u8 nlw = FIELD_GET(PCI_EXP_LNKSTA_NLW, status);
+
+	return !(status & PCI_EXP_LNKSTA_LT) && (status & PCI_EXP_LNKSTA_DLLLA) &&
+	       nlw && pcie_bw_valid(port, cls, nlw) &&
+	       (!target || cls == target) && (!width || nlw == width);
+}
+
 static int pcie_wait_negotiated(struct pci_dev *pdev, u16 target, u8 width)
 {
 	unsigned long end = jiffies + msecs_to_jiffies(PCIE_LINK_RETRAIN_TIMEOUT_MS);
@@ -4678,9 +4710,7 @@ static int pcie_wait_negotiated(struct pci_dev *pdev, u16 target, u8 width)
 		ret = pcie_read_word_checked(pdev, PCI_EXP_LNKSTA, &status);
 		if (ret)
 			return ret;
-		if (!(status & PCI_EXP_LNKSTA_LT) && (status & PCI_EXP_LNKSTA_DLLLA) &&
-		    FIELD_GET(PCI_EXP_LNKSTA_NLW, status) == width &&
-		    (!target || FIELD_GET(PCI_EXP_LNKSTA_CLS, status) == target))
+		if (pcie_bw_negotiated(pdev, status, target, width))
 			return 0;
 		usleep_range(1000, 2000);
 	} while (time_before(jiffies, end));
@@ -4722,6 +4752,9 @@ static int __pcie_retrain_link(struct pci_dev *pdev, bool use_lt, u16 target, u8
 	rc = target ? pcie_wait_negotiated(pdev, target, width) :
 		      pcie_wait_for_link_status(pdev, use_lt, !use_lt);
 
+	if (target && rc && pcie_bw_managed(pdev))
+		return rc;
+
 	/* Clearing LBMS may race the IRQ, so refresh the cached link speed. */
 	err = pcie_reset_lbms(pdev);
 	if (!target) {
@@ -4729,9 +4762,15 @@ static int __pcie_retrain_link(struct pci_dev *pdev, bool use_lt, u16 target, u8
 			pcie_update_link_speed(pdev->subordinate, PCIE_LINK_RETRAIN);
 		return rc;
 	}
+	if (err && pcie_bw_managed(pdev))
+		return err;
+
+	/* A failed request may still have changed the negotiated speed. */
 	if (!rc)
 		rc = err;
 	err = pcie_read_word_checked(pdev, PCI_EXP_LNKSTA, &status);
+	if (!err && !rc && !pcie_bw_negotiated(pdev, status, target, width))
+		rc = -EAGAIN;
 	if (!err)
 		err = pcie_read_word_checked(pdev, PCI_EXP_LNKSTA2, &status2);
 	if (!err && pdev->subordinate)
@@ -4741,7 +4780,7 @@ static int __pcie_retrain_link(struct pci_dev *pdev, bool use_lt, u16 target, u8
 
 int pcie_retrain_link_checked(struct pci_dev *pdev, u16 target, u8 width)
 {
-	if (!target || !width)
+	if (!pcie_bw_valid(pdev, target, width))
 		return -EINVAL;
 	return __pcie_retrain_link(pdev, true, target, width);
 }

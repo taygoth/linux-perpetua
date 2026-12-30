@@ -637,6 +637,12 @@ static inline int pci_channel_offline(struct pci_dev *pdev)
  */
 #define PCI_DOMAIN_NR_NOT_SET (-1)
 
+enum pcie_bw_op {
+	PCIE_BW_SET,
+	PCIE_BW_LIMIT,
+	PCIE_BW_RESTORE,
+};
+
 struct pci_host_bridge {
 	struct device	dev;
 	struct pci_bus	*bus;		/* Root bus */
@@ -663,13 +669,19 @@ struct pci_host_bridge {
 					struct pci_dev *dev);
 	/*
 	 * Optional, synchronous. With pci_bus_sem and ASPM lock held,
-	 * take the host reset lock, verify NLW == width before and after
-	 * change(port, target, use_lt), and verify final CLS == target.
+	 * take the host reset lock and verify the final speed and width.
+	 * SET requires exact width. For PM the host owns the cookie and
+	 * resolves the speed before calling change with width zero.
 	 * Neither callback may re-enter PCI topology or ASPM APIs.
 	 */
+	bool bw_managed;
+	/* Immutable bounds for managed requests and link samples. */
+	u8 bw_max_speed;
+	u8 bw_max_width;
 	int (*change_link_speed)(struct pci_dev *port, struct pci_dev *ep,
 				 u16 target, u8 width, bool use_lt,
-				 int (*change)(struct pci_dev *, u16, bool));
+				 int (*change)(struct pci_dev *, u16, u8, bool),
+				 enum pcie_bw_op op, u64 *cookie);
 	/* Advisory only; called under pci_bus_sem without waking the link. */
 	bool (*link_speed_ready)(struct pci_dev *port);
 	void		*release_data;
@@ -2320,11 +2332,32 @@ static inline unsigned int pci_irq_type(struct pci_dev *pdev)
 }
 #endif /* CONFIG_PCI */
 
+#ifdef CONFIG_PCI
+bool pcie_bw_managed(struct pci_dev *ep);
+#else
+static inline bool pcie_bw_managed(struct pci_dev *ep)
+{
+	return false;
+}
+#endif
+
 #ifdef CONFIG_PCIEPORTBUS
+int pcie_bw_limit(struct pci_dev *ep, u64 *cookie);
+int pcie_bw_restore(struct pci_dev *ep, u64 cookie);
 bool pcie_bw_scale_supported(struct pci_dev *ep);
 bool pcie_bw_scale_ready(struct pci_dev *ep);
 int pcie_bw_scale(struct pci_dev *ep, u8 speed, u8 width);
 #else
+static inline int pcie_bw_limit(struct pci_dev *ep, u64 *cookie)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int pcie_bw_restore(struct pci_dev *ep, u64 cookie)
+{
+	return -EOPNOTSUPP;
+}
+
 static inline bool pcie_bw_scale_supported(struct pci_dev *ep)
 {
 	return false;

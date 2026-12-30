@@ -1133,13 +1133,16 @@ pci_ers_result_t pcie_do_recovery(struct pci_dev *dev,
 		pci_ers_result_t (*reset_subordinates)(struct pci_dev *pdev));
 
 bool pcie_wait_for_link(struct pci_dev *pdev, bool active);
+bool pcie_bw_valid(struct pci_dev *port, u16 speed, u8 width);
+bool pcie_bw_negotiated(struct pci_dev *port, u16 status, u16 target, u8 width);
 int pcie_read_word_checked(struct pci_dev *dev, int reg, u16 *val);
 int pcie_update_word_checked(struct pci_dev *dev, int reg, u16 mask, u16 value);
 int pcie_retrain_link_checked(struct pci_dev *pdev, u16 target, u8 width);
 int pcie_retrain_link(struct pci_dev *pdev, bool use_lt);
 int pcie_aspm_change_speed(struct pci_dev *port, struct pci_dev *ep, u16 target,
 			   u8 width, bool use_lt,
-			   int (*change)(struct pci_dev *, u16, bool));
+			   int (*change)(struct pci_dev *, u16, u8, bool),
+			   enum pcie_bw_op op, u64 *cookie);
 
 /* ASPM-related functionality we need even without CONFIG_PCIEASPM */
 void pci_save_ltr_state(struct pci_dev *dev);

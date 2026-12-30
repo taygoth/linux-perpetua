@@ -126,6 +126,9 @@ int pcie_set_target_speed(struct pci_dev *port, enum pci_bus_speed speed_req,
 
 	if (WARN_ON_ONCE(!pcie_valid_speed(speed_req)))
 		return -EINVAL;
+	/* A generic TLS writer cannot participate in the host PM reservation. */
+	if (pcie_bw_managed(port))
+		return -EOPNOTSUPP;
 
 	if (bus && bus->cur_bus_speed == speed_req)
 		return 0;
@@ -161,7 +164,7 @@ int pcie_set_target_speed(struct pci_dev *port, enum pci_bus_speed speed_req,
 
 static struct pci_dev *pcie_bw_port(struct pci_dev *ep)
 {
-	const u8 required = BIT(1) | BIT(2);
+	u8 required = BIT(1) | BIT(2);
 	struct pci_dev *port;
 
 	lockdep_assert_held_read(&pci_bus_sem);
@@ -172,6 +175,8 @@ static struct pci_dev *pcie_bw_port(struct pci_dev *ep)
 		return NULL;
 
 	port = pci_upstream_bridge(ep);
+	if (pcie_bw_managed(ep))
+		required |= BIT(3);
 	if (!port || port->subordinate != ep->bus || !pci_is_root_bus(port->bus) ||
 	    !pci_is_pcie(port) || pci_pcie_type(port) != PCI_EXP_TYPE_ROOT_PORT ||
 	    !port->link_active_reporting || !pcie_cap_has_lnkctl2(port) ||
@@ -218,42 +223,94 @@ static int pcie_bw_check(struct pci_dev *port, u16 target, u8 width)
 	ret = pcie_read_word_checked(port, PCI_EXP_LNKSTA, &status);
 	if (ret)
 		return ret;
-	if (!(status & PCI_EXP_LNKSTA_DLLLA) || (status & PCI_EXP_LNKSTA_LT))
+	return pcie_bw_negotiated(port, status, target, width) ? 0 : -EAGAIN;
+}
+
+static bool pcie_bw_lost(struct pci_dev *port, struct pci_dev *ep)
+{
+	return pci_channel_offline(port) || pci_channel_offline(ep) ||
+	       READ_ONCE(port->current_state) != PCI_D0 || READ_ONCE(ep->current_state) != PCI_D0;
+}
+
+/*
+ * The host must establish a safe retrain window and retain coverage
+ * through final verification or rollback. Never touch EP config in M2.
+ */
+static int pcie_bw_managed_change(struct pci_dev *port, struct pci_dev *ep,
+				  u16 target, u8 width)
+{
+	u16 status, ctl;
+	u8 cls, tls;
+	int ret;
+
+	ret = pcie_read_word_checked(port, PCI_EXP_LNKCTL2, &ctl);
+	if (ret || pcie_bw_lost(port, ep))
+		return -ENOTRECOVERABLE;
+	tls = FIELD_GET(PCI_EXP_LNKCTL2_TLS, ctl);
+	if (!pcie_bw_valid(port, tls, 0))
+		return -ENOTRECOVERABLE;
+	ret = pcie_read_word_checked(port, PCI_EXP_LNKSTA, &status);
+	if (ret || pcie_bw_lost(port, ep) || !pcie_bw_negotiated(port, status, 0, 0))
+		return -ENOTRECOVERABLE;
+	cls = FIELD_GET(PCI_EXP_LNKSTA_CLS, status);
+	if (width && FIELD_GET(PCI_EXP_LNKSTA_NLW, status) != width)
 		return -EAGAIN;
-	if (!FIELD_GET(PCI_EXP_LNKSTA_CLS, status) ||
-	    FIELD_GET(PCI_EXP_LNKSTA_CLS, status) > 2 ||
-	    FIELD_GET(PCI_EXP_LNKSTA_NLW, status) != width)
-		return -EAGAIN;
-	if (target && FIELD_GET(PCI_EXP_LNKSTA_CLS, status) != target)
-		return -EAGAIN;
-	return 0;
+
+	if (tls != target) {
+		ret = pcie_update_word_checked(port, PCI_EXP_LNKCTL2,
+					       PCI_EXP_LNKCTL2_TLS, target);
+		if (ret || pcie_bw_lost(port, ep))
+			return -ENOTRECOVERABLE;
+	}
+	if (cls != target) {
+		/* Width is negotiated autonomously. Check it after training. */
+		ret = pcie_retrain_link_checked(port, target, 0);
+		if (pcie_bw_lost(port, ep))
+			return -ENOTRECOVERABLE;
+		if (ret)
+			return ret == -EAGAIN ? ret : -ENOTRECOVERABLE;
+	}
+	ret = pcie_read_word_checked(port, PCI_EXP_LNKCTL2, &ctl);
+	if (ret || pcie_bw_lost(port, ep))
+		return -ENOTRECOVERABLE;
+	if (FIELD_GET(PCI_EXP_LNKCTL2_TLS, ctl) != target)
+		return -ENOTRECOVERABLE;
+	ret = pcie_read_word_checked(port, PCI_EXP_LNKSTA, &status);
+	if (ret || pcie_bw_lost(port, ep) || !pcie_bw_negotiated(port, status, 0, 0))
+		return -ENOTRECOVERABLE;
+	return pcie_bw_negotiated(port, status, target, width) ? 0 : -EAGAIN;
 }
 
 /* Called synchronously under the host reset lock. pci_bus_sem pins the
  * sole downstream function. Save only ASPMC, not CLKPM or ASPM policy.
  */
-static int pcie_bw_change(struct pci_dev *port, u16 target, bool use_lt)
+static int pcie_bw_change(struct pci_dev *port, u16 target, u8 width, bool use_lt)
 {
 	struct pci_dev *ep;
 	u16 child, parent, status;
-	u8 width;
+	bool managed = pcie_bw_managed(port);
 	int ret, err;
 
 	lockdep_assert_held_read(&pci_bus_sem);
 	ep = list_first_entry(&port->subordinate->devices, struct pci_dev, bus_list);
 	if (!use_lt || pci_channel_offline(port) || pci_channel_offline(ep))
-		return -ENODEV;
+		return managed ? -ENOTRECOVERABLE : -ENODEV;
+	if (!pcie_bw_valid(port, target, width) ||
+	    !(port->supported_speeds & ep->supported_speeds & BIT(target)))
+		return -EINVAL;
+	if (test_bit(PCI_LINK_ASPM_FAILED, &ep->priv_flags))
+		return managed ? -ENOTRECOVERABLE : -EIO;
+	if (managed) {
+		if (pcie_bw_lost(port, ep))
+			return -ENOTRECOVERABLE;
+		return pcie_bw_managed_change(port, ep, target, width);
+	}
+
 	ret = pcie_read_word_checked(port, PCI_EXP_LNKSTA, &status);
 	if (ret)
 		return ret;
-	width = FIELD_GET(PCI_EXP_LNKSTA_NLW, status);
-	if (!width || !(status & PCI_EXP_LNKSTA_DLLLA) || (status & PCI_EXP_LNKSTA_LT))
+	if (!pcie_bw_negotiated(port, status, 0, width))
 		return -EAGAIN;
-	if (!FIELD_GET(PCI_EXP_LNKSTA_CLS, status) ||
-	    FIELD_GET(PCI_EXP_LNKSTA_CLS, status) > 2)
-		return -EAGAIN;
-	if (test_bit(PCI_LINK_ASPM_FAILED, &ep->priv_flags))
-		return -EIO;
 
 	/* A failed retrain may leave TLS pointing at the other speed. */
 	if (FIELD_GET(PCI_EXP_LNKSTA_CLS, status) == target) {
@@ -304,10 +361,14 @@ restore_child:
 	return ret ?: pcie_bw_check(port, target, width);
 }
 
-static int pcie_bw_scale_locked(struct pci_dev *port, struct pci_dev *ep, u8 speed, u8 width)
+static int pcie_bw_scale_locked(struct pci_dev *port, struct pci_dev *ep,
+				u8 speed, u8 width, enum pcie_bw_op op, u64 *cookie)
 {
-	int ret = -EBUSY;
+	bool guarded = pcie_bw_managed(ep);
+	int ret = guarded ? -ENOTRECOVERABLE : -EBUSY;
 
+	if (guarded && pcie_bw_lost(port, ep))
+		return ret;
 	if (pm_runtime_get_if_active(&port->dev) <= 0)
 		return ret;
 	if (pm_runtime_get_if_active(&ep->dev) <= 0)
@@ -316,7 +377,8 @@ static int pcie_bw_scale_locked(struct pci_dev *port, struct pci_dev *ep, u8 spe
 		goto put_ep;
 
 	if (!pci_channel_offline(port) && !pci_channel_offline(ep))
-		ret = pcie_aspm_change_speed(port, ep, speed, width, true, pcie_bw_change);
+		ret = pcie_aspm_change_speed(port, ep, speed, width, true,
+					     pcie_bw_change, op, cookie);
 put_ep:
 	pm_runtime_put(&ep->dev);
 put_port:
@@ -324,10 +386,41 @@ put_port:
 	return ret;
 }
 
+static int pcie_bw_request(struct pci_dev *ep, u8 speed, u8 width,
+			   enum pcie_bw_op op, u64 *cookie)
+{
+	struct pcie_bwctrl_data *data;
+	struct pci_dev *port;
+	int ret = -EOPNOTSUPP;
+
+	down_read(&pci_bus_sem);
+	port = pcie_bw_port(ep);
+	if (!port) {
+		if (pcie_bw_managed(ep))
+			ret = -ENOTRECOVERABLE;
+		goto out;
+	}
+
+	down_read(&pcie_bwctrl_setspeed_rwsem);
+	data = port->link_bwctrl;
+	if (data)
+		mutex_lock(&data->set_speed_mutex);
+	ret = pcie_bw_scale_locked(port, ep, speed, width, op, cookie);
+	if (data)
+		mutex_unlock(&data->set_speed_mutex);
+	up_read(&pcie_bwctrl_setspeed_rwsem);
+	/* Neither an ACK nor a NACK is safe after losing either channel. */
+	if (pcie_bw_managed(ep) && pcie_bw_lost(port, ep))
+		ret = -ENOTRECOVERABLE;
+out:
+	up_read(&pci_bus_sem);
+	return ret;
+}
+
 /**
  * pcie_bw_scale - request an exact speed on a live, direct endpoint link
  * @ep: caller-referenced endpoint, with driver teardown excluded
- * @speed: target generation (1 or 2)
+ * @speed: target generation within host limits (1 or 2 for legacy hosts)
  * @width: required negotiated lane count, not a request to resize
  *
  * Context: process context, without PCI bus or ASPM locks.
@@ -335,31 +428,44 @@ put_port:
  */
 int pcie_bw_scale(struct pci_dev *ep, u8 speed, u8 width)
 {
-	struct pcie_bwctrl_data *data;
-	struct pci_dev *port;
-	int ret = -EOPNOTSUPP;
-
-	if (speed < 1 || speed > 2 || !width)
+	/* Managed SET must establish access even to reject a malformed request. */
+	if (!pcie_bw_managed(ep) && (!speed || speed > 2 || !width || width > 2))
 		return -EINVAL;
 
-	down_read(&pci_bus_sem);
-	port = pcie_bw_port(ep);
-	if (!port)
-		goto out;
-
-	down_read(&pcie_bwctrl_setspeed_rwsem);
-	data = port->link_bwctrl;
-	if (data)
-		mutex_lock(&data->set_speed_mutex);
-	ret = pcie_bw_scale_locked(port, ep, speed, width);
-	if (data)
-		mutex_unlock(&data->set_speed_mutex);
-	up_read(&pcie_bwctrl_setspeed_rwsem);
-out:
-	up_read(&pci_bus_sem);
-	return ret;
+	return pcie_bw_request(ep, speed, width, PCIE_BW_SET, NULL);
 }
 EXPORT_SYMBOL_GPL(pcie_bw_scale);
+
+/* Same calling context as SET. Even a no-op must reserve a host slot. */
+int pcie_bw_limit(struct pci_dev *ep, u64 *cookie)
+{
+	u64 id = 0;
+	int ret;
+
+	if (!cookie || *cookie)
+		return -EINVAL;
+	if (!pcie_bw_managed(ep))
+		return -EOPNOTSUPP;
+	ret = pcie_bw_request(ep, 0, 0, PCIE_BW_LIMIT, &id);
+	if (ret)
+		return ret;
+	if (!id)
+		return -ENOTRECOVERABLE;
+	*cookie = id;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(pcie_bw_limit);
+
+/* Any restore error requires the caller to keep endpoint I/O blocked. */
+int pcie_bw_restore(struct pci_dev *ep, u64 cookie)
+{
+	if (!cookie)
+		return -EINVAL;
+	if (!pcie_bw_managed(ep))
+		return -EOPNOTSUPP;
+	return pcie_bw_request(ep, 0, 0, PCIE_BW_RESTORE, &cookie);
+}
+EXPORT_SYMBOL_GPL(pcie_bw_restore);
 
 static void pcie_bwnotif_enable(struct pcie_device *srv)
 {
