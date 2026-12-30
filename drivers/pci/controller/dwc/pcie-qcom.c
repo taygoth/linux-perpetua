@@ -228,6 +228,9 @@
 /* AXI_MSTR_RESP_COMP_CTRL1 register fields */
 #define CFG_BRIDGE_SB_INIT			BIT(0)
 
+/* Kaanapali RC0: allow autonomous width recovery in PORT_LANE_SKEW. */
+#define QCOM_PCIE_LANE_UPCONFIG			BIT(5)
+
 /* PCI_EXP_SLTCAP register fields */
 #define PCIE_CAP_SLOT_POWER_LIMIT_VAL		FIELD_PREP(PCI_EXP_SLTCAP_SPLV, 250)
 #define PCIE_CAP_SLOT_POWER_LIMIT_SCALE		FIELD_PREP(PCI_EXP_SLTCAP_SPLS, 1)
@@ -403,6 +406,8 @@ struct qcom_cesta_data {
  * @opp_off: OPP release attempted
  */
 struct qcom_cesta {
+	struct pci_ops root_ops;
+	struct pci_ops *saved_ops;
 	const struct qcom_cesta_data *data;
 	void __iomem *sm;
 	struct crm_hw *crm;
@@ -428,6 +433,14 @@ struct qcom_cesta {
 	bool opp_off;
 };
 
+/* reset_lock serializes this slot; no lock is held across system sleep. */
+struct qcom_bw_slot {
+	struct pci_dev *ep;
+	u64 serial;
+	u16 saved;
+	bool failed;
+};
+
 struct qcom_pcie {
 	struct dw_pcie *pci;
 	void __iomem *parf;			/* DT parf */
@@ -447,6 +460,7 @@ struct qcom_pcie {
 	int wake_irq;
 	bool wake_armed;
 	struct mutex reset_lock;
+	struct qcom_bw_slot slot;
 	bool managed;
 	bool speed_ready;
 	bool speed_suspended;
@@ -461,6 +475,11 @@ static int qcom_pcie_change_link_speed(struct pci_dev *port, struct pci_dev *ep,
 				       int (*change)(struct pci_dev *, u16, u8, bool),
 				       enum pcie_bw_op op, u64 *cookie);
 static bool qcom_pcie_link_speed_ready(struct pci_dev *port);
+static int qcom_cesta_confirm(struct qcom_pcie *pcie);
+static int qcom_pcie_icc_opp_update(struct qcom_pcie *pcie, bool bootstrap);
+static int qcom_cesta_mark_broken(struct qcom_pcie *pcie, int error);
+static int qcom_cesta_add_bus(struct pci_bus *bus);
+static struct pci_ops qcom_cesta_blocked_ops;
 static int qcom_pcie_reset_root_port(struct pci_host_bridge *bridge,
 				  struct pci_dev *pdev);
 
@@ -490,6 +509,20 @@ static void qcom_pcie_perst_deassert(struct qcom_pcie *pcie)
 	__qcom_pcie_perst_assert(pcie, false);
 }
 
+static int qcom_pcie_upconfig(struct dw_pcie *pci, bool setup)
+{
+	u32 val = dw_pcie_readl_dbi(pci, PORT_LANE_SKEW);
+
+	if (val == U32_MAX)
+		return -EIO;
+	if (setup && !(val & QCOM_PCIE_LANE_UPCONFIG)) {
+		dw_pcie_writel_dbi(pci, PORT_LANE_SKEW, val | QCOM_PCIE_LANE_UPCONFIG);
+		val = dw_pcie_readl_dbi(pci, PORT_LANE_SKEW);
+	}
+
+	return val != U32_MAX && (val & QCOM_PCIE_LANE_UPCONFIG) ? 0 : -EIO;
+}
+
 static int qcom_pcie_start_link(struct dw_pcie *pci)
 {
 	struct qcom_pcie *pcie = to_qcom_pcie(pci);
@@ -498,6 +531,10 @@ static int qcom_pcie_start_link(struct dw_pcie *pci)
 
 	if (pcie_get_link_speed(pci->max_link_speed) == PCIE_SPEED_16_0GT)
 		qcom_pcie_common_set_16gt_lane_margining(pci);
+
+	/* RC setup must not have lost the setting before LTSSM starts. */
+	if (pcie->managed && qcom_pcie_upconfig(pci, false))
+		return -EIO;
 
 	/* Enable Link Training state machine */
 	if (pcie->cfg->ops->ltssm_enable)
@@ -1357,6 +1394,9 @@ static void qcom_pcie_host_post_init_2_7_0(struct qcom_pcie *pcie)
 			pm_runtime_forbid(&rp->dev);
 	}
 
+	if (pcie->pci->suspended)
+		return;
+
 	pci_walk_bus(pp->bridge->bus, qcom_pcie_enable_aspm, NULL);
 }
 
@@ -1695,13 +1735,9 @@ static int qcom_cesta_probe(struct platform_device *pdev, struct qcom_pcie *pcie
 	if (resource_size(res) < CESTA_SM_START + 4)
 		return -EINVAL;
 
-	/*
-	 * The vendor stack never hands a link faster than this to CESTA, and
-	 * the hand-off was only validated at that speed. Boards that want
-	 * CESTA cap the link with max-link-speed.
-	 */
+	/* The DRV ceiling is independent of the qualified active limit. */
 	ret = of_pci_get_max_link_speed(dev->of_node);
-	if (ret < 0 || ret > pcie->cfg->cesta->max_link_speed)
+	if (!pcie->managed && (ret < 0 || ret > cesta->data->max_link_speed))
 		return -EOPNOTSUPP;
 
 	/*
@@ -1753,15 +1789,10 @@ static int qcom_cesta_probe(struct platform_device *pdev, struct qcom_pcie *pcie
 	return 0;
 }
 
-/*
- * CESTA performance level for the fastest speed the link may train to: 2 for
- * Gen1 and one more per generation. The vendor driver votes it before link
- * training; it covers a link that bandwidth control retrains up later, as
- * nothing here votes again on a speed change.
- */
+/* Start at the bootstrap ceiling. Only a checked D0 change may raise it. */
 static u32 qcom_cesta_perf(struct qcom_pcie *pcie)
 {
-	return CRM_PERF_GEN(pcie->pci->max_link_speed);
+	return CRM_PERF_GEN(pcie->managed ? 2 : pcie->pci->max_link_speed);
 }
 
 /* Hand the controller resources to CESTA once the link is up */
@@ -1772,12 +1803,11 @@ static void qcom_cesta_start(struct qcom_pcie *pcie)
 	struct dw_pcie *pci = pcie->pci;
 	struct crm_result result;
 	unsigned int i;
+	u32 perf = qcom_cesta_perf(pcie);
 	u32 val;
 	int ret;
 
-	cesta->perf = qcom_cesta_perf(pcie);
-
-	ret = crm_hw_vote_result(cesta->crm, cesta->perf, cesta->perf, 0, &result);
+	ret = crm_hw_vote_result(cesta->crm, perf, perf, 0, &result);
 	if (ret) {
 		if (result.stage == CRM_REQUESTED)
 			cesta->start_pending = result.target;
@@ -1794,6 +1824,7 @@ static void qcom_cesta_start(struct qcom_pcie *pcie)
 		return;
 	}
 
+	cesta->perf = perf;
 	writel(0, cesta->sm + CESTA_SM_PWR_CTRL);
 	writel(0, cesta->sm + CESTA_SM_PWR_MASK);
 	for (i = 0; i < ARRAY_SIZE(data->seq); i++)
@@ -1875,6 +1906,13 @@ static int qcom_pcie_host_init(struct dw_pcie_rp *pp)
 	struct qcom_pcie *pcie = to_qcom_pcie(pci);
 	int ret;
 
+	if (pcie->managed && (pci->max_link_speed != 3 || pci->num_lanes != 2 ||
+			      IS_ENABLED(CONFIG_PCI_LOCKLESS_CONFIG) ||
+			      IS_ENABLED(CONFIG_PCIE_DW_DEBUGFS) ||
+			      pp->use_imsi_rx || pp->ecam_enabled || !pp->bridge->child_ops ||
+			      pp->bridge->ops->add_bus || pp->bridge->bus))
+		return -EOPNOTSUPP;
+
 	qcom_pcie_perst_assert(pcie);
 
 	ret = pcie->cfg->ops->init(pcie);
@@ -1913,7 +1951,17 @@ static int qcom_pcie_host_init(struct dw_pcie_rp *pp)
 	 * Endpoint drivers read this when they probe, before CESTA starts:
 	 * with CESTA the link stays in L1.2 through every system suspend.
 	 */
-	if (pcie->cesta && !pcie->cesta->released && !pcie->cesta->start_pending) {
+	if (pcie->managed) {
+		ret = qcom_pcie_upconfig(pci, true);
+		if (ret)
+			goto err_pwrctrl_power_off;
+
+		/* Keep config closed until the root bus callback admits the scan. */
+		pcie->cesta->saved_ops = pp->bridge->ops;
+		pcie->cesta->root_ops = qcom_cesta_blocked_ops;
+		pcie->cesta->root_ops.add_bus = qcom_cesta_add_bus;
+		pp->bridge->ops = &pcie->cesta->root_ops;
+	} else if (pcie->cesta && !pcie->cesta->released && !pcie->cesta->start_pending) {
 		pp->bridge->suspend_keeps_link = 1;
 		pp->bridge->suspend_keeps_link_always = 1;
 	}
@@ -1929,7 +1977,10 @@ static int qcom_pcie_host_init(struct dw_pcie_rp *pp)
 	pp->bridge->reset_root_port = qcom_pcie_reset_root_port;
 	if (!pp->bridge->bus && pcie->cfg == &cfg_kaanapali &&
 	    of_get_pci_domain_nr(pci->dev->of_node) == 0 &&
-	    pci->max_link_speed == 2 && pci->num_lanes == 2) {
+	    (pci->max_link_speed == 2 || pcie->managed) && pci->num_lanes == 2) {
+		pp->bridge->bw_managed = pcie->managed;
+		pp->bridge->bw_max_speed = pci->max_link_speed;
+		pp->bridge->bw_max_width = pci->num_lanes;
 		pp->bridge->link_speed_ready = qcom_pcie_link_speed_ready;
 		pp->bridge->change_link_speed = qcom_pcie_change_link_speed;
 	}
@@ -2011,6 +2062,38 @@ static void qcom_pcie_host_deinit(struct dw_pcie_rp *pp)
 	pcie->cfg->ops->deinit(pcie);
 }
 
+/* Cover both lanes even when the endpoint has narrowed the link. */
+static int qcom_bw_apply_opp(struct qcom_pcie *pcie, u32 perf, bool promotion)
+{
+	struct device *dev = pcie->pci->dev;
+	unsigned long max_freq = ULONG_MAX;
+	struct dev_pm_opp *opp;
+	int ret;
+
+	if (!pcie->managed)
+		opp = dev_pm_opp_find_freq_floor(dev, &max_freq);
+	else if (perf == CRM_PERF_GEN(3))
+		opp = dev_pm_opp_find_freq_exact(dev, 16000000, true);
+	else if (perf == CRM_PERF_GEN(2))
+		opp = dev_pm_opp_find_freq_exact(dev, 10000000, true);
+	else
+		return -EINVAL;
+
+	if (IS_ERR(opp))
+		return promotion ? -EAGAIN : PTR_ERR(opp);
+
+	ret = dev_pm_opp_set_opp(dev, opp);
+	dev_pm_opp_put(opp);
+
+	/* Even -EAGAIN from set_opp may follow a partial vote. */
+	return ret && promotion ? -ENOTRECOVERABLE : ret;
+}
+
+static int qcom_bw_set_opp(struct qcom_pcie *pcie, u32 perf)
+{
+	return qcom_bw_apply_opp(pcie, perf, false);
+}
+
 static void qcom_pcie_host_post_init(struct dw_pcie_rp *pp)
 {
 	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
@@ -2029,6 +2112,29 @@ static void qcom_pcie_host_post_init(struct dw_pcie_rp *pp)
 	 */
 	pp->bridge->broken_l1ss_resume = true;
 
+	if (pcie->managed) {
+		struct qcom_cesta *cesta = pcie->cesta;
+
+		if (cesta->broken)
+			return;
+		if (!pcie->speed_ready) {
+			/* Before scan only. A child may change speed during probe. */
+			if (!dw_pcie_link_up(pci) || qcom_pcie_upconfig(pci, false) ||
+			    qcom_pcie_icc_opp_update(pcie, true))
+				goto fail;
+			qcom_cesta_start(pcie);
+			if (!cesta->running || qcom_cesta_confirm(pcie) ||
+			    qcom_pcie_icc_opp_update(pcie, true) ||
+			    qcom_bw_set_opp(pcie, CRM_PERF_GEN(2)) ||
+			    qcom_cesta_confirm(pcie))
+				goto fail;
+			pp->bridge->suspend_keeps_link = 1;
+			pp->bridge->suspend_keeps_link_always = 1;
+			pcie->speed_ready = true;
+			return;
+		}
+	}
+
 	if (pcie->cfg->ops->host_post_init)
 		pcie->cfg->ops->host_post_init(pcie);
 
@@ -2036,9 +2142,33 @@ static void qcom_pcie_host_post_init(struct dw_pcie_rp *pp)
 	 * CESTA needs a running link: it takes over in the state the link
 	 * is in, and the CRM vote does not complete before the PHY is up.
 	 */
-	if (pcie->cesta && !pcie->cesta->running && !pcie->cesta->released &&
-	    !pcie->cesta->start_pending && dw_pcie_link_up(pci))
+	if (!pcie->managed && pcie->cesta && !pcie->cesta->running &&
+	    !pcie->cesta->released && !pcie->cesta->start_pending && dw_pcie_link_up(pci))
 		qcom_cesta_start(pcie);
+	return;
+
+fail:
+	qcom_cesta_mark_broken(pcie, -EIO);
+}
+
+/*
+ * The PCI core ignores add_bus errors. Leave an empty, inaccessible root
+ * and retain the host resources on failure, even for a late START ACK.
+ * This runs after link training but before pci_scan_child_bus().
+ */
+static int qcom_cesta_add_bus(struct pci_bus *bus)
+{
+	struct dw_pcie_rp *pp = bus->sysdata;
+	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
+	struct qcom_pcie *pcie = to_qcom_pcie(pci);
+
+	qcom_pcie_host_post_init(pp);
+	if (pcie->speed_ready) {
+		pp->bridge->ops = pcie->cesta->saved_ops;
+		pci_bus_set_ops(bus, pp->bridge->ops);
+	}
+
+	return 0;
 }
 
 static void qcom_pcie_host_pme_turn_off(struct dw_pcie_rp *pp)
@@ -2263,7 +2393,8 @@ static int qcom_pcie_icc_init(struct qcom_pcie *pcie)
 	return 0;
 }
 
-static int qcom_pcie_set_link_vote(struct qcom_pcie *pcie, u32 speed, u32 width)
+static int qcom_pcie_set_link_vote(struct qcom_pcie *pcie, u32 speed, u32 width,
+				   bool live_set)
 {
 	struct dw_pcie *pci = pcie->pci;
 	struct dev_pm_opp_key key = {};
@@ -2301,13 +2432,32 @@ static int qcom_pcie_set_link_vote(struct qcom_pcie *pcie, u32 speed, u32 width)
 		if (IS_ERR(opp))
 			return PTR_ERR(opp);
 		ret = dev_pm_opp_set_opp(pci->dev, opp);
-		if (ret)
+		if (ret) {
+			/*
+			 * Partial votes can leave the cached OPP stale. Block
+			 * SET and reset under reset_lock until a fresh probe.
+			 */
+			if (live_set) {
+				pcie->speed_ready = false;
+				pcie->slot.failed = true;
+			}
 			dev_err(pci->dev, "Failed to set OPP for freq (%lu): %d\n",
 				freq_kbps * width, ret);
+		}
 		dev_pm_opp_put(opp);
 	}
 
 	return ret;
+}
+
+/* A matching target is necessary, not proof of a hardware speed cap. */
+static bool qcom_bw_sample(u16 status, u16 tls, u16 ceiling)
+{
+	u16 speed = FIELD_GET(PCI_EXP_LNKSTA_CLS, status);
+	u16 width = FIELD_GET(PCI_EXP_LNKSTA_NLW, status);
+
+	return (status & PCI_EXP_LNKSTA_DLLLA) && !(status & PCI_EXP_LNKSTA_LT) &&
+	       speed && speed <= ceiling && speed == tls && width && width <= 2;
 }
 
 static int qcom_pcie_vote_from_status(struct qcom_pcie *pcie, u16 status)
@@ -2327,13 +2477,14 @@ static int qcom_pcie_vote_from_status(struct qcom_pcie *pcie, u16 status)
 	    ((status & PCI_EXP_LNKSTA_LT) || !speed || speed > 2 || !width || width > 2))
 		return -EAGAIN;
 
-	return qcom_pcie_set_link_vote(pcie, speed, width);
+	return qcom_pcie_set_link_vote(pcie, speed, width, false);
 }
 
-static int qcom_pcie_icc_opp_update(struct qcom_pcie *pcie)
+static int qcom_pcie_icc_opp_update(struct qcom_pcie *pcie, bool bootstrap)
 {
 	struct dw_pcie *pci = pcie->pci;
 	u16 offset, status;
+	int ret;
 
 	if (pci->pp.bridge->change_link_speed && pcie->reset_failed)
 		return -EIO;
@@ -2341,25 +2492,31 @@ static int qcom_pcie_icc_opp_update(struct qcom_pcie *pcie)
 	offset = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
 	if (!offset)
 		return -ENODEV;
-	status = readw(pci->dbi_base + offset + PCI_EXP_LNKSTA);
+
+	/* DLLLA may precede the end of training. Consume the polled sample. */
+	if (bootstrap && pci->pp.bridge->change_link_speed) {
+		ret = readw_poll_timeout_atomic(pci->dbi_base + offset + PCI_EXP_LNKSTA,
+						status, status == 0xffff ||
+						!(status & PCI_EXP_LNKSTA_DLLLA) ||
+						!(status & PCI_EXP_LNKSTA_LT), 10, 10000);
+		if (ret)
+			return ret;
+	} else {
+		status = readw(pci->dbi_base + offset + PCI_EXP_LNKSTA);
+	}
+	if (pcie->managed) {
+		u16 ctl = readw(pci->dbi_base + offset + PCI_EXP_LNKCTL2);
+
+		/* Keep the managed envelope independent of the sampled width. */
+		return qcom_bw_sample(status, FIELD_GET(PCI_EXP_LNKCTL2_TLS, ctl), 2) ? 0 : -EIO;
+	}
 
 	return qcom_pcie_vote_from_status(pcie, status);
 }
 
-static int qcom_pcie_set_max_opp(struct device *dev)
+static int qcom_pcie_set_max_opp(struct qcom_pcie *pcie)
 {
-	unsigned long max_freq = ULONG_MAX;
-	struct dev_pm_opp *opp;
-	int ret;
-
-	opp = dev_pm_opp_find_freq_floor(dev, &max_freq);
-	if (IS_ERR(opp))
-		return PTR_ERR(opp);
-
-	ret = dev_pm_opp_set_opp(dev, opp);
-	dev_pm_opp_put(opp);
-
-	return ret;
+	return qcom_bw_set_opp(pcie, CRM_PERF_GEN(3));
 }
 
 /*
@@ -2378,6 +2535,16 @@ static int qcom_pcie_reset_root_port(struct pci_host_bridge *bridge,
 	int ret;
 
 	guard(mutex)(&pcie->reset_lock);
+
+	if (pcie->slot.ep || (bridge->change_link_speed && pcie->speed_suspended))
+		return -EBUSY;
+	/* OFF is irreversible; there is no managed re-arm after teardown. */
+	if (pcie->managed)
+		return pcie->cesta->broken ? -ENOTRECOVERABLE : -EOPNOTSUPP;
+
+	/* !speed_ready alone is normal during initial training. */
+	if (bridge->change_link_speed && pcie->slot.failed)
+		return -EBUSY;
 
 	ret = qcom_cesta_take_core(pcie);
 	if (ret)
@@ -2413,7 +2580,7 @@ static int qcom_pcie_reset_root_port(struct pci_host_bridge *bridge,
 	if (bridge->change_link_speed) {
 		if (!pcie->use_pm_opp && !pcie->icc_mem)
 			return -EOPNOTSUPP;
-		ret = qcom_pcie_set_link_vote(pcie, 2, 2);
+		ret = qcom_pcie_set_link_vote(pcie, 2, 2, false);
 		if (ret)
 			return ret;
 	}
@@ -2916,13 +3083,28 @@ static int qcom_pcie_probe(struct platform_device *pdev)
 	 * probe(), OPP will be updated using qcom_pcie_icc_opp_update().
 	 */
 	if (!ret) {
-		ret = qcom_pcie_set_max_opp(dev);
+		/* Check the bootstrap OPP before applying the managed maximum. */
+		if (pcie->managed) {
+			struct dev_pm_opp *opp;
+
+			opp = dev_pm_opp_find_freq_exact(dev, 10000000, true);
+			if (IS_ERR(opp)) {
+				ret = PTR_ERR(opp);
+				goto err_pm_runtime_put;
+			}
+			dev_pm_opp_put(opp);
+		}
+
+		ret = qcom_pcie_set_max_opp(pcie);
 		if (ret) {
 			dev_err_probe(dev, ret, "Failed to set max OPP\n");
 			goto err_pm_runtime_put;
 		}
 
 		pcie->use_pm_opp = true;
+	} else if (pcie->managed) {
+		ret = -EOPNOTSUPP;
+		goto err_pm_runtime_put;
 	} else {
 		/* Skip ICC init if OPP is supported as it is handled by OPP */
 		ret = qcom_pcie_icc_init(pcie);
@@ -3018,7 +3200,7 @@ static int qcom_pcie_probe(struct platform_device *pdev)
 			enable_irq(irq);
 		}
 		if (!pcie->managed) {
-			ret = qcom_pcie_icc_opp_update(pcie);
+			ret = qcom_pcie_icc_opp_update(pcie, true);
 			if (pp->bridge->change_link_speed)
 				pcie->speed_ready = !ret;
 		}
@@ -3264,7 +3446,7 @@ static int qcom_pcie_drv_resume(struct qcom_pcie *pcie)
 	ret = qcom_pcie_drv_send(pcie, QCOM_PCIE_DRV_CMD_DISABLE_L1SS_SLEEP);
 
 	if (pcie->use_pm_opp)
-		qcom_pcie_set_max_opp(dev);
+		qcom_pcie_set_max_opp(pcie);
 	icc_enable(pcie->icc_cpu);
 	icc_enable(pcie->icc_mem);
 
@@ -3277,7 +3459,7 @@ static int qcom_pcie_drv_resume(struct qcom_pcie *pcie)
 	if (!ret)
 		ret = qcom_pcie_drv_send(pcie, QCOM_PCIE_DRV_CMD_DISABLE);
 
-	qcom_pcie_icc_opp_update(pcie);
+	qcom_pcie_icc_opp_update(pcie, false);
 
 	return ret;
 }
@@ -3412,7 +3594,7 @@ static int qcom_cesta_unblock(struct qcom_pcie *pcie)
 	return ret;
 }
 
-static int qcom_cesta_fail(struct qcom_pcie *pcie, int error)
+static int qcom_cesta_mark_broken(struct qcom_pcie *pcie, int error)
 {
 	struct qcom_cesta *cesta = pcie->cesta;
 	struct device *dev = pcie->pci->dev;
@@ -3573,18 +3755,20 @@ static int qcom_pcie_change_link_speed(struct pci_dev *port, struct pci_dev *ep,
 		return ret;
 
 	/* Cover either direction and any width negotiated during retrain. */
-	ret = qcom_pcie_set_link_vote(pcie, 2, 2);
+	ret = qcom_pcie_set_link_vote(pcie, 2, 2, true);
 	if (ret)
 		return ret;
 
 	ret = change(port, target, requested_width, use_lt);
+	if (ret == -ENOTRECOVERABLE)
+		return ret;
 
 	/* Keep the Gen2 x2 vote unless the new operating point is certain. */
 	status = qcom_pcie_speed_status(port, target, requested_width, true);
 	if (ret || status || (target == 2 && requested_width == 2))
 		return ret ?: status;
 
-	return qcom_pcie_set_link_vote(pcie, target, requested_width);
+	return qcom_pcie_set_link_vote(pcie, target, requested_width, true);
 }
 
 /* Restore only the resources that entry attempted to release. */
@@ -3597,7 +3781,7 @@ static int qcom_cesta_reclaim(struct qcom_pcie *pcie, bool abort)
 	int ret;
 
 	if (cesta->opp_off) {
-		ret = qcom_pcie_set_max_opp(dev);
+		ret = qcom_pcie_set_max_opp(pcie);
 		if (ret)
 			goto fail;
 		cesta->opp_off = false;
@@ -3667,7 +3851,7 @@ static int qcom_cesta_reclaim(struct qcom_pcie *pcie, bool abort)
 	cesta->held = false;
 	return 0;
 fail:
-	return qcom_cesta_fail(pcie, ret);
+	return qcom_cesta_mark_broken(pcie, ret);
 }
 
 static int qcom_cesta_suspend(struct qcom_pcie *pcie)
@@ -3684,7 +3868,7 @@ static int qcom_cesta_suspend(struct qcom_pcie *pcie)
 	ret = qcom_cesta_notify(pcie, PHY_PCIE_CESTA_PREPARE);
 	if (ret) {
 		err = qcom_cesta_unblock(pcie);
-		return err ? qcom_cesta_fail(pcie, err) : ret;
+		return err ? qcom_cesta_mark_broken(pcie, err) : ret;
 	}
 
 	qcom_cesta_set_l1ss_timer(pcie, true);
@@ -3735,7 +3919,7 @@ abort:
 		dev_err(dev, "CESTA rollback failed: %d (entry %d)\n", err, ret);
 	return ret;
 fail:
-	return qcom_cesta_fail(pcie, ret);
+	return qcom_cesta_mark_broken(pcie, ret);
 }
 
 struct qcom_pcie_ep_scan {
@@ -3843,13 +4027,13 @@ static int qcom_cesta_suspend_noirq(struct qcom_pcie *pcie)
 		return ret;
 	ret = qcom_cesta_confirm(pcie);
 	if (ret)
-		return qcom_cesta_fail(pcie, ret);
+		return qcom_cesta_mark_broken(pcie, ret);
 	ret = qcom_cesta_link(pcie);
 	if (ret <= 0)
-		return qcom_cesta_fail(pcie, ret ?: -ENOLINK);
+		return qcom_cesta_mark_broken(pcie, ret ?: -ENOLINK);
 	ret = qcom_cesta_begin(pcie);
 	if (ret)
-		return qcom_cesta_fail(pcie, ret);
+		return qcom_cesta_mark_broken(pcie, ret);
 
 	return qcom_cesta_suspend(pcie);
 }
@@ -3986,7 +4170,7 @@ static int qcom_pcie_resume_noirq(struct device *dev)
 
 	if (pcie->pci->suspended) {
 		if (pcie->use_pm_opp) {
-			ret = qcom_pcie_set_max_opp(dev);
+			ret = qcom_pcie_set_max_opp(pcie);
 			if (ret) {
 				dev_err(dev, "Failed to set max OPP: %d\n", ret);
 				return ret;
@@ -4015,7 +4199,7 @@ static int qcom_pcie_resume_noirq(struct device *dev)
 	} else {
 		if (pm_suspend_target_state != PM_SUSPEND_MEM) {
 			if (pcie->use_pm_opp) {
-				ret = qcom_pcie_set_max_opp(dev);
+				ret = qcom_pcie_set_max_opp(pcie);
 				if (ret) {
 					dev_err(dev, "Failed to set max OPP: %d\n", ret);
 					return ret;
@@ -4031,7 +4215,7 @@ static int qcom_pcie_resume_noirq(struct device *dev)
 		}
 	}
 
-	qcom_pcie_icc_opp_update(pcie);
+	qcom_pcie_icc_opp_update(pcie, false);
 
 	return 0;
 disable_icc_mem:
