@@ -1393,6 +1393,7 @@ static int mhi_pci_generic_edl_trigger(struct mhi_controller *mhi_cntrl)
 {
 	void __iomem *base = mhi_cntrl->regs;
 	void __iomem *edl_db;
+	unsigned long flags;
 	int ret;
 	u32 val;
 
@@ -1411,8 +1412,15 @@ static int mhi_pci_generic_edl_trigger(struct mhi_controller *mhi_cntrl)
 
 	edl_db = base + val + (8 * MHI_EDL_DB);
 
+	spin_lock_irqsave(&mhi_cntrl->bw.io_lock, flags);
+	if (mhi_cntrl->bw.blocked) {
+		spin_unlock_irqrestore(&mhi_cntrl->bw.io_lock, flags);
+		ret = -ENOTRECOVERABLE;
+		goto err_get_chdb;
+	}
 	mhi_cntrl->write_reg(mhi_cntrl, edl_db + 4, upper_32_bits(MHI_EDL_COOKIE));
 	mhi_cntrl->write_reg(mhi_cntrl, edl_db, lower_32_bits(MHI_EDL_COOKIE));
+	spin_unlock_irqrestore(&mhi_cntrl->bw.io_lock, flags);
 
 	mhi_soc_reset(mhi_cntrl);
 

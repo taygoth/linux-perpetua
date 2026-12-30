@@ -355,6 +355,9 @@ static inline bool mhi_is_active(struct mhi_controller *mhi_cntrl)
 
 static inline void mhi_trigger_resume(struct mhi_controller *mhi_cntrl)
 {
+	if (READ_ONCE(mhi_cntrl->bw.blocked))
+		return;
+
 	pm_wakeup_event(&mhi_cntrl->mhi_dev->dev, 0);
 	mhi_cntrl->runtime_get(mhi_cntrl);
 	mhi_cntrl->runtime_put(mhi_cntrl);

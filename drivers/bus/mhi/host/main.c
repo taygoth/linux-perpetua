@@ -12,6 +12,7 @@
 #include <linux/list.h>
 #include <linux/mhi.h>
 #include <linux/module.h>
+#include <linux/panic.h>
 #include <linux/skbuff.h>
 #include <linux/slab.h>
 #include "internal.h"
@@ -20,7 +21,21 @@
 int __must_check mhi_read_reg(struct mhi_controller *mhi_cntrl,
 			      void __iomem *base, u32 offset, u32 *out)
 {
-	return mhi_cntrl->read_reg(mhi_cntrl, base + offset, out);
+	struct mhi_bw_state *bw = &mhi_cntrl->bw;
+	unsigned long flags;
+	int ret = -ENOTRECOVERABLE;
+
+	/* Panic RDDM cannot wait for a stopped CPU holding the gate. */
+	if (oops_in_progress) {
+		if (!spin_trylock_irqsave(&bw->io_lock, flags))
+			return -EIO;
+	} else {
+		spin_lock_irqsave(&bw->io_lock, flags);
+	}
+	if (!bw->blocked)
+		ret = mhi_cntrl->read_reg(mhi_cntrl, base + offset, out);
+	spin_unlock_irqrestore(&bw->io_lock, flags);
+	return ret;
 }
 
 int __must_check mhi_read_reg_field(struct mhi_controller *mhi_cntrl,
@@ -64,7 +79,18 @@ int __must_check mhi_poll_reg_field(struct mhi_controller *mhi_cntrl,
 void mhi_write_reg(struct mhi_controller *mhi_cntrl, void __iomem *base,
 		   u32 offset, u32 val)
 {
-	mhi_cntrl->write_reg(mhi_cntrl, base + offset, val);
+	struct mhi_bw_state *bw = &mhi_cntrl->bw;
+	unsigned long flags;
+
+	if (oops_in_progress) {
+		if (!spin_trylock_irqsave(&bw->io_lock, flags))
+			return;
+	} else {
+		spin_lock_irqsave(&bw->io_lock, flags);
+	}
+	if (!bw->blocked)
+		mhi_cntrl->write_reg(mhi_cntrl, base + offset, val);
+	spin_unlock_irqrestore(&bw->io_lock, flags);
 }
 
 int __must_check mhi_write_reg_field(struct mhi_controller *mhi_cntrl,
@@ -601,20 +627,43 @@ bool mhi_bw_ready(struct mhi_controller *mhi_cntrl)
 }
 EXPORT_SYMBOL_GPL(mhi_bw_ready);
 
+static void mhi_bw_discard(struct mhi_bw_state *bw)
+{
+	bw->paused = true;
+	bw->db = NULL;
+	bw->retries = 0;
+	bw->pending = false;
+	bw->epoch++;
+}
+
 void mhi_bw_invalidate(struct mhi_controller *mhi_cntrl)
 {
 	struct mhi_bw_state *bw = &mhi_cntrl->bw;
 	unsigned long flags;
 
 	spin_lock_irqsave(&bw->lock, flags);
-	bw->paused = true;
-	bw->db = NULL;
-	bw->retries = 0;
-	bw->pending = false;
-	bw->epoch++;
+	mhi_bw_discard(bw);
 	spin_unlock_irqrestore(&bw->lock, flags);
 	wake_up_all(&bw->wait);
 }
+
+void mhi_bw_block_io(struct mhi_controller *c)
+{
+	struct mhi_bw_state *bw = &c->bw;
+	unsigned long flags;
+
+	/* Same order as ACK. Do not wait for the worker: it may be us. */
+	spin_lock_irqsave(&bw->lock, flags);
+	if (!bw->blocked) {
+		spin_lock(&bw->io_lock);
+		WRITE_ONCE(bw->blocked, true);
+		spin_unlock(&bw->io_lock);
+		mhi_bw_discard(bw);
+	}
+	spin_unlock_irqrestore(&bw->lock, flags);
+	wake_up_all(&bw->wait);
+}
+EXPORT_SYMBOL_GPL(mhi_bw_block_io);
 
 void mhi_bw_quiesce(struct mhi_controller *mhi_cntrl)
 {
@@ -747,6 +796,11 @@ static bool mhi_bw_process(struct mhi_controller *mhi_cntrl, u64 epoch)
 	if (allow_scale)
 		ret = mhi_cntrl->bw_scale(mhi_cntrl, MHI_TRE_GET_EV_LINKSPEED(&tre),
 					  MHI_TRE_GET_EV_LINKWIDTH(&tre));
+	/* Lost access is terminal even if STOP raced with the callback. */
+	if (ret == -ENOTRECOVERABLE) {
+		mhi_bw_block_io(mhi_cntrl);
+		return false;
+	}
 	status = !ret ? 0 : (ret == -EINVAL ? 1 : 0xf);
 
 	read_lock_bh(&mhi_cntrl->pm_lock);

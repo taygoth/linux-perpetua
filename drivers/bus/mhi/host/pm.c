@@ -1080,6 +1080,9 @@ int mhi_pm_fast_suspend(struct mhi_controller *mhi_cntrl)
 	struct mhi_chan *itr, *tmp;
 	int ret = 0;
 
+	if (READ_ONCE(mhi_cntrl->bw.blocked))
+		return -ENOTRECOVERABLE;
+
 	if (mhi_cntrl->pm_state == MHI_PM_DISABLE)
 		return -EINVAL;
 
@@ -1101,7 +1104,9 @@ int mhi_pm_fast_suspend(struct mhi_controller *mhi_cntrl)
 	tasklet_disable(&mhi_cntrl->mhi_event->task);
 	write_lock_irq(&mhi_cntrl->pm_lock);
 
-	if (MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state)) {
+	if (READ_ONCE(mhi_cntrl->bw.blocked)) {
+		ret = -ENOTRECOVERABLE;
+	} else if (MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state)) {
 		ret = -EIO;
 	} else if (mhi_cntrl->wake_set ||
 		   atomic_read(&mhi_cntrl->dev_wake) ||
@@ -1147,6 +1152,9 @@ int mhi_pm_fast_resume(struct mhi_controller *mhi_cntrl)
 {
 	struct mhi_chan *itr, *tmp;
 
+	if (READ_ONCE(mhi_cntrl->bw.blocked))
+		return -ENOTRECOVERABLE;
+
 	if (mhi_cntrl->pm_state == MHI_PM_DISABLE)
 		return 0;
 
@@ -1164,7 +1172,8 @@ int mhi_pm_fast_resume(struct mhi_controller *mhi_cntrl)
 	tasklet_disable(&mhi_cntrl->mhi_event->task);
 	write_lock_irq(&mhi_cntrl->pm_lock);
 
-	if (mhi_cntrl->pm_state != MHI_PM_M3 ||
+	if (READ_ONCE(mhi_cntrl->bw.blocked) ||
+	    mhi_cntrl->pm_state != MHI_PM_M3 ||
 	    mhi_cntrl->dev_state != MHI_STATE_M3_FAST) {
 		write_unlock_irq(&mhi_cntrl->pm_lock);
 		tasklet_enable(&mhi_cntrl->mhi_event->task);
@@ -1203,6 +1212,9 @@ EXPORT_SYMBOL_GPL(mhi_pm_fast_resume);
 int __mhi_device_get_sync(struct mhi_controller *mhi_cntrl)
 {
 	int ret;
+
+	if (READ_ONCE(mhi_cntrl->bw.blocked))
+		return -ENOTRECOVERABLE;
 
 	/* Wake up the device */
 	read_lock_bh(&mhi_cntrl->pm_lock);
@@ -1303,6 +1315,8 @@ int mhi_async_power_up(struct mhi_controller *mhi_cntrl)
 	dev_info(dev, "Requested to power ON\n");
 
 	mhi_bw_stop(mhi_cntrl);
+	if (READ_ONCE(mhi_cntrl->bw.blocked))
+		return -ENOTRECOVERABLE;
 
 	/* Supply default wake routines if not provided by controller driver */
 	if (!mhi_cntrl->wake_get || !mhi_cntrl->wake_put ||

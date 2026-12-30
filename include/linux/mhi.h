@@ -314,6 +314,8 @@ struct mhi_bw_state {
 	struct mhi_event *event;
 	struct delayed_work work;
 	struct mutex mutex; /* serialize quiesce and resume */
+	spinlock_t io_lock; /* innermost: serialize register callbacks with fence */
+	bool blocked; /* latched under both lock and io_lock until unregister */
 	spinlock_t lock; /* protects the fields below and work submission */
 	void __iomem *db;
 	u64 epoch;
@@ -402,7 +404,8 @@ struct mhi_bw_state {
  * @no_m3: Device doesn't support M3 state
  * @irq_flags: irq flags passed to request_irq (optional)
  * @mru: the default MRU for the MHI device
- * @bw_scale: Sleepable link change; 0 success, -EINVAL invalid, else NACK
+ * @bw_scale: Sleepable link change; 0 success, -EINVAL invalid,
+ *            -ENOTRECOVERABLE unsafe transport (no reply), else NACK
  * @bw: Private bandwidth scaling state
  *
  * Fields marked as (required) need to be populated by the controller driver
@@ -781,6 +784,9 @@ void mhi_bw_quiesce(struct mhi_controller *mhi_cntrl);
 bool mhi_bw_resume(struct mhi_controller *mhi_cntrl, bool allow_scale);
 /* Discard this generation and drain; only READY can prepare another. */
 void mhi_bw_stop(struct mhi_controller *mhi_cntrl);
+
+/* Non-sleeping terminal fence. Never call from a register callback. */
+void mhi_bw_block_io(struct mhi_controller *c);
 
 /**
  * mhi_device_get_sync - Disable device low power mode. Synchronously

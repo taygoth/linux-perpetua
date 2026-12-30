@@ -557,7 +557,7 @@ static void mhi_bw_configure(struct mhi_controller *mhi_cntrl, u32 chdb, u32 erd
 	val = MHI_BW_CFG_ENABLE | FIELD_PREP(MHI_BW_CFG_DB, MHI_BW_DB) |
 	      FIELD_PREP(MHI_BW_CFG_ER, bw->event->er_index);
 	spin_lock_irqsave(&bw->lock, flags);
-	if (bw->epoch == epoch) {
+	if (!bw->blocked && bw->epoch == epoch) {
 		mhi_write_reg(mhi_cntrl, mhi_cntrl->regs, cfg, val);
 		if (mhi_read_reg(mhi_cntrl, mhi_cntrl->regs, cfg, &readback) ||
 		    readback != val) {
@@ -1055,6 +1055,7 @@ int mhi_register_controller(struct mhi_controller *mhi_cntrl,
 	mhi_cntrl->bw = (struct mhi_bw_state) { .paused = true };
 	init_waitqueue_head(&mhi_cntrl->bw.wait);
 	spin_lock_init(&mhi_cntrl->bw.lock);
+	spin_lock_init(&mhi_cntrl->bw.io_lock);
 	mutex_init(&mhi_cntrl->bw.mutex);
 	INIT_DELAYED_WORK(&mhi_cntrl->bw.work, mhi_bw_worker);
 
