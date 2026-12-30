@@ -310,6 +310,7 @@ struct mhi_controller_config {
 
 /* Core-private state for the single optional BW_SCALE event ring. */
 struct mhi_bw_state {
+	wait_queue_head_t wait; /* M0 or gate closure, not boot MMIO waiters */
 	struct mhi_event *event;
 	struct delayed_work work;
 	struct mutex mutex; /* serialize quiesce and resume */

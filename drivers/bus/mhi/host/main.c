@@ -613,6 +613,7 @@ void mhi_bw_invalidate(struct mhi_controller *mhi_cntrl)
 	bw->pending = false;
 	bw->epoch++;
 	spin_unlock_irqrestore(&bw->lock, flags);
+	wake_up_all(&bw->wait);
 }
 
 void mhi_bw_quiesce(struct mhi_controller *mhi_cntrl)
@@ -624,6 +625,7 @@ void mhi_bw_quiesce(struct mhi_controller *mhi_cntrl)
 	spin_lock_irqsave(&bw->lock, flags);
 	bw->paused = true;
 	spin_unlock_irqrestore(&bw->lock, flags);
+	wake_up_all(&bw->wait);
 	cancel_delayed_work_sync(&bw->work);
 	mutex_unlock(&bw->mutex);
 }
@@ -765,12 +767,28 @@ out:
 	return more;
 }
 
+/* Do not inherit the firmware boot timeout or resume across M3. */
+#define MHI_BW_M0_TIMEOUT_MS 2000U
+
+static bool mhi_bw_wake_done(struct mhi_controller *c, u64 epoch)
+{
+	struct mhi_bw_state *bw = &c->bw;
+	unsigned long flags;
+	bool done;
+
+	spin_lock_irqsave(&bw->lock, flags);
+	done = bw->paused || bw->epoch != epoch || READ_ONCE(c->pm_state) != MHI_PM_M2;
+	spin_unlock_irqrestore(&bw->lock, flags);
+	return done;
+}
+
 void mhi_bw_worker(struct work_struct *work)
 {
 	struct mhi_controller *mhi_cntrl = container_of(work, struct mhi_controller, bw.work.work);
 	struct mhi_bw_state *bw = &mhi_cntrl->bw;
 	unsigned long flags;
 	u64 epoch;
+	bool active;
 
 	/* M2 can be woken, but never initiate resume across an M3 fence. */
 	read_lock_bh(&mhi_cntrl->pm_lock);
@@ -784,35 +802,49 @@ void mhi_bw_worker(struct work_struct *work)
 		read_unlock_bh(&mhi_cntrl->pm_lock);
 		return;
 	}
+	mhi_cntrl->wake_get(mhi_cntrl, true);
 	spin_unlock_irqrestore(&bw->lock, flags);
 	read_unlock_bh(&mhi_cntrl->pm_lock);
 
-	if (mhi_device_get_sync(mhi_cntrl->mhi_dev))
-		goto retry;
+	wait_event_timeout(bw->wait, mhi_bw_wake_done(mhi_cntrl, epoch),
+			   msecs_to_jiffies(min_t(unsigned int, mhi_cntrl->timeout_ms,
+						  MHI_BW_M0_TIMEOUT_MS)));
+	read_lock_bh(&mhi_cntrl->pm_lock);
+	spin_lock_irqsave(&bw->lock, flags);
+	active = !bw->paused && bw->epoch == epoch && mhi_cntrl->pm_state == MHI_PM_M0;
+	spin_unlock_irqrestore(&bw->lock, flags);
+	read_unlock_bh(&mhi_cntrl->pm_lock);
+	if (!active)
+		goto put_wake;
 	if (mhi_cntrl->runtime_get(mhi_cntrl) < 0) {
 		/* Balance pm_runtime_get() even on error. */
 		mhi_cntrl->runtime_put(mhi_cntrl);
-		mhi_device_put(mhi_cntrl->mhi_dev);
-		goto retry;
+		active = false;
+		goto put_wake;
 	}
 	while (mhi_bw_process(mhi_cntrl, epoch))
 		cond_resched();
 	mhi_cntrl->runtime_put(mhi_cntrl);
-	mhi_device_put(mhi_cntrl->mhi_dev);
+put_wake:
+	read_lock_bh(&mhi_cntrl->pm_lock);
 	spin_lock_irqsave(&bw->lock, flags);
-	if (epoch == bw->epoch)
-		bw->retries = 0;
-	spin_unlock_irqrestore(&bw->lock, flags);
-	return;
+	/* Balance the vote but do not clear a stale doorbell after reset. */
+	mhi_cntrl->wake_put(mhi_cntrl, epoch != bw->epoch);
 
-retry:
 	/* An unread TRE need not generate a second interrupt. */
-	spin_lock_irqsave(&bw->lock, flags);
-	if (epoch == bw->epoch && !bw->paused && bw->retries < 2) {
-		bw->retries++;
-		schedule_delayed_work(&bw->work, 1);
+	if (epoch == bw->epoch && !bw->paused) {
+		if (active) {
+			bw->retries = 0;
+		} else if (bw->retries < 2) {
+			bw->retries++;
+			schedule_delayed_work(&bw->work, 1);
+		} else {
+			dev_warn_ratelimited(&mhi_cntrl->mhi_dev->dev,
+					     "BW wake retries exhausted\n");
+		}
 	}
 	spin_unlock_irqrestore(&bw->lock, flags);
+	read_unlock_bh(&mhi_cntrl->pm_lock);
 }
 
 static int parse_xfer_event(struct mhi_controller *mhi_cntrl,

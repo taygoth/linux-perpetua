@@ -340,6 +340,7 @@ int mhi_pm_m0_transition(struct mhi_controller *mhi_cntrl)
 	mhi_cntrl->wake_put(mhi_cntrl, false);
 	read_unlock_bh(&mhi_cntrl->pm_lock);
 	wake_up_all(&mhi_cntrl->state_event);
+	wake_up_all(&mhi_cntrl->bw.wait);
 	mhi_bw_kick(mhi_cntrl);
 
 	return 0;
