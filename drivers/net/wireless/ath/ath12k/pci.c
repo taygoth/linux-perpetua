@@ -983,6 +983,147 @@ int ath12k_pci_block_io(struct ath12k_pci *p)
 	return -ENOTRECOVERABLE;
 }
 
+static bool ath12k_pci_pm_live(struct ath12k_pci *p)
+{
+	struct ath12k_base *ab = p->ab;
+
+	return !READ_ONCE(ab->hif.io_blocked) && !p->bw_removed &&
+	       ab->suspend_keeps_link_always && p->mhi_ctrl &&
+	       !test_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags) &&
+	       !test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags) &&
+	       !test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags) &&
+	       mhi_bw_session_valid(p->mhi_ctrl, p->bw_epoch);
+}
+
+/* Before ownership, a discarded queue needs no FINISH. Veto suspend
+ * without blocking a pending RDDM callback or reset worker. Query the
+ * current epoch: a replacement READY session is not a discarded queue.
+ */
+static int ath12k_pci_pm_begin_lost(struct ath12k_pci *p)
+{
+	struct ath12k_base *ab = p->ab;
+	bool has_db;
+	u64 epoch;
+
+	if (!p->bw_entered && !p->bw_cookie && !p->bw_removed &&
+	    ab->suspend_keeps_link_always && p->mhi_ctrl &&
+	    !READ_ONCE(ab->hif.io_blocked) &&
+	    !test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags) &&
+	    mhi_bw_session(p->mhi_ctrl, &epoch, &has_db) == -ESTALE)
+		return -EBUSY;
+
+	return ath12k_pci_block_io(p);
+}
+
+/* bw_lock serializes each step with STOP, never the sleep interval.
+ * The owner excludes a new START until all firmware cleanup has finished.
+ */
+static int ath12k_pci_pm_transition(struct ath12k_pci *p,
+				    enum ath12k_pm_owner owner,
+				    enum ath12k_pm_action action)
+{
+	int ret;
+
+	if (READ_ONCE(p->ab->hif.io_blocked))
+		return -ENOTRECOVERABLE;
+
+	if (action == ATH12K_PM_BEGIN) {
+		if (!p->bw_started || p->bw_owner)
+			return -EBUSY;
+		if (p->mhi_ctrl &&
+		    (test_bit(ATH12K_FLAG_RECOVERY, &p->ab->dev_flags) ||
+		     test_bit(ATH12K_FLAG_CRASH_FLUSH, &p->ab->dev_flags)) &&
+		    mhi_bw_session_valid(p->mhi_ctrl, p->bw_epoch))
+			return -EBUSY;
+		if (!ath12k_pci_pm_live(p))
+			return ath12k_pci_pm_begin_lost(p);
+
+		/* Pending response or unread TRE: MHI reopens and kicks on veto. */
+		ret = mhi_bw_pause_session(p->mhi_ctrl, p->bw_epoch, p->bw_has_db);
+		if (ret && ret != -EBUSY && ret != -ESTALE)
+			goto block;
+		if (ret == -ESTALE || !ath12k_pci_pm_live(p))
+			return ath12k_pci_pm_begin_lost(p);
+		if (ret)
+			return ret;
+		p->bw_owner = owner;
+		return 0;
+	}
+
+	if (!owner || p->bw_owner != owner || !ath12k_pci_pm_live(p))
+		goto block;
+
+	switch (action) {
+	case ATH12K_PM_ENTER:
+		if (p->bw_entered)
+			goto block;
+		p->bw_entered = true;
+		ret = ath12k_mhi_suspend(p);
+		/* A late TRE vetoes before commit. Only FINISH can kick it. */
+		if (!ath12k_pci_pm_live(p) ||
+		    (ret && ret != -EBUSY && ret != -EAGAIN))
+			goto block;
+		if (ret)
+			return ret;
+
+		/* The wrapper has committed its suspend bit. Never retry LIMIT. */
+		ret = pcie_bw_limit(p->pdev, &p->bw_cookie);
+		if (ret == -ENOTRECOVERABLE || !ath12k_pci_pm_live(p))
+			goto block;
+		if (!ret && p->bw_cookie)
+			return 0;
+		if (!ret || p->bw_cookie)
+			goto block;
+
+		/* Safe rejection: this callback may never get a paired resume. */
+		if (ath12k_mhi_resume(p) || !ath12k_pci_pm_live(p))
+			goto block;
+		return ret;
+	case ATH12K_PM_EXIT:
+		if (!p->bw_cookie || pcie_bw_restore(p->pdev, p->bw_cookie))
+			goto block;
+		p->bw_cookie = 0;
+		if (!ath12k_pci_pm_live(p) || ath12k_mhi_resume(p) ||
+		    !ath12k_pci_pm_live(p))
+			goto block;
+		return 0;
+	case ATH12K_PM_CHECK:
+		/* The owner and epoch are live; never wake under LIMIT. */
+		if (p->bw_cookie)
+			goto block;
+		return 0;
+	case ATH12K_PM_FINISH:
+		if (p->bw_cookie || mhi_bw_open_session(p->mhi_ctrl, p->bw_epoch,
+						       p->bw_enabled) ||
+		    !ath12k_pci_pm_live(p))
+			goto block;
+		p->bw_entered = false;
+		p->bw_owner = ATH12K_PM_NONE;
+		return 0;
+	default:
+		break;
+	}
+block:
+	return ath12k_pci_block_io(p);
+}
+
+static int ath12k_pci_pm_step(struct ath12k_base *ab, enum ath12k_pm_owner owner,
+			      enum ath12k_pm_action action)
+{
+	struct ath12k_pci *p = ath12k_pci_priv(ab);
+	int ret;
+
+	mutex_lock(&p->bw_lock);
+	ret = ath12k_pci_pm_transition(p, owner, action);
+	mutex_unlock(&p->bw_lock);
+	if (ret == -ENOTRECOVERABLE) {
+		ath12k_hif_irq_disable(ab);
+		ath12k_hif_ce_irq_disable(ab);
+	}
+
+	return ret;
+}
+
 static bool ath12k_pci_bw_control(struct ath12k_base *ab, enum ath12k_bw_op op)
 {
 	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
@@ -995,8 +1136,17 @@ static bool ath12k_pci_bw_control(struct ath12k_base *ab, enum ath12k_bw_op op)
 	if (ab_pci->bw_removed || !ab_pci->mhi_ctrl)
 		goto out;
 
+	if (ab->hif.bw_managed && op != ATH12K_BW_STOP && op != ATH12K_BW_REMOVE &&
+	    (ab_pci->bw_owner || READ_ONCE(ab->hif.io_blocked) ||
+	     op == ATH12K_BW_PAUSE || op == ATH12K_BW_RESUME))
+		goto out;
+
 	switch (op) {
 	case ATH12K_BW_PREPARE:
+		if (ab->hif.bw_managed &&
+		    mhi_bw_session(ab_pci->mhi_ctrl, &ab_pci->bw_epoch,
+				   &ab_pci->bw_has_db))
+			break;
 		ab_pci->bw_prepared = true;
 		break;
 	case ATH12K_BW_START:
@@ -1011,11 +1161,17 @@ static bool ath12k_pci_bw_control(struct ath12k_base *ab, enum ath12k_bw_op op)
 			  test_bit(ATH12K_PCI_FLAG_MULTI_MSI_VECTORS, &ab_pci->flags) &&
 			  !test_bit(ATH12K_PCI_ASPM_RESTORE, &ab_pci->flags) &&
 			  ab_pci->bw_aspm_ok && mhi_bw_ready(ab_pci->mhi_ctrl) &&
-			  pcie_bw_scale_supported(ab_pci->pdev) &&
-			  (op != ATH12K_BW_START || pcie_bw_scale_ready(ab_pci->pdev));
+			  (op == ATH12K_BW_START ? pcie_bw_scale_ready(ab_pci->pdev) :
+			   pcie_bw_scale_supported(ab_pci->pdev));
 
 		/* READY may already have attracted a request. Don't strand it. */
-		ab_pci->bw_started = mhi_bw_resume(ab_pci->mhi_ctrl, enabled);
+		if (ab->hif.bw_managed) {
+			enabled = enabled && ab_pci->bw_has_db;
+			ab_pci->bw_started = !mhi_bw_open_session(ab_pci->mhi_ctrl,
+							     ab_pci->bw_epoch, enabled);
+		} else {
+			ab_pci->bw_started = mhi_bw_resume(ab_pci->mhi_ctrl, enabled);
+		}
 		enabled = enabled && ab_pci->bw_started;
 		ab_pci->bw_enabled = enabled;
 		break;
@@ -1023,6 +1179,9 @@ static bool ath12k_pci_bw_control(struct ath12k_base *ab, enum ath12k_bw_op op)
 		ab_pci->bw_removed = true;
 		fallthrough;
 	case ATH12K_BW_STOP:
+		/* Do not wait for a future PM callback or drop its PCI token. */
+		if (ab_pci->bw_owner)
+			ath12k_pci_block_io(ab_pci);
 		ab_pci->bw_enabled = false;
 		ab_pci->bw_started = false;
 		ab_pci->bw_configured = 0;
@@ -1052,7 +1211,10 @@ static void ath12k_pci_bw_configure(struct ath12k *ar)
 
 	/* Serialize the send with STOP. A MAC restart is not a firmware reset. */
 	mutex_lock(&ab_pci->bw_lock);
-	if (!ab_pci->bw_enabled || ab_pci->bw_paused || ab_pci->bw_removed ||
+	if (READ_ONCE(ab->hif.io_blocked) ||
+	    (ab->hif.bw_managed && !ath12k_pci_pm_live(ab_pci)) ||
+	    !ab_pci->bw_enabled || ab_pci->bw_owner || ab_pci->bw_paused ||
+	    ab_pci->bw_removed ||
 	    (ab_pci->bw_configured & BIT(ar->pdev_idx)) ||
 	    !mhi_bw_ready(ab_pci->mhi_ctrl))
 		goto out;
@@ -1708,6 +1870,7 @@ void ath12k_pci_power_down(struct ath12k_base *ab, bool is_suspend)
 }
 
 static const struct ath12k_hif_ops ath12k_pci_hif_ops = {
+	.pm_step = ath12k_pci_pm_step,
 	.bw_control = ath12k_pci_bw_control,
 	.bw_configure = ath12k_pci_bw_configure,
 	.start = ath12k_pci_start,
@@ -1764,6 +1927,10 @@ static int ath12k_pci_pm_prepare(struct device *dev)
 	ab->suspend_drops_link = !host->suspend_keeps_link &&
 				 dev_of_node(host->dev.parent);
 
+	if (ab->hif.bw_managed && (!ab->suspend_keeps_link_always ||
+				   READ_ONCE(ab->hif.io_blocked)))
+		return -EBUSY;
+
 	return 0;
 }
 
@@ -1799,6 +1966,7 @@ static int ath12k_pci_probe(struct pci_dev *pdev,
 	ab_pci->ab = ab;
 	ab_pci->pdev = pdev;
 	ab->hif.ops = &ath12k_pci_hif_ops;
+	ab->hif.bw_managed = pcie_bw_managed(pdev);
 	ab->fw_mode = ATH12K_QMI_FIRMWARE_MODE_NORMAL;
 	pci_set_drvdata(pdev, ab);
 	ath12k_pci_pm_prepare(ab->dev);
@@ -2056,6 +2224,24 @@ static __maybe_unused int ath12k_pci_pm_suspend_late(struct device *dev)
 	 * stays in D0, as on the vendor stack: saving the state keeps the PCI
 	 * core from putting it and its root port into D3hot.
 	 */
+	if (!ret && ab->hif.bw_managed) {
+		struct ath12k_pci *p = ath12k_pci_priv(ab);
+		struct pci_dev *pdev = to_pci_dev(dev);
+
+		guard(mutex)(&p->bw_lock);
+		if (!p->bw_owner || !p->bw_cookie || !ath12k_pci_pm_live(p) ||
+		    pdev->current_state != PCI_D0 || pdev->state_saved)
+			return -EBUSY;
+
+		/* A capability save can fail after state_saved was set. Our
+		 * failed late callback will not get a matching resume_early.
+		 */
+		ret = pci_save_state(pdev);
+		if (ret)
+			pci_load_saved_state(pdev, NULL);
+		return ret;
+	}
+
 	if (!ret && (ath12k_wow_d0 >= 0 ? ath12k_wow_d0 : ab->suspend_keeps_link) && /* DRV-DEBUG */
 	    ath12k_core_wow_suspended(ab))
 		pci_save_state(to_pci_dev(dev));

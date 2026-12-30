@@ -11,6 +11,7 @@
 #include <linux/pci.h>
 
 #include "core.h"
+#include "hif.h"
 
 #define PCIE_SOC_GLOBAL_RESET			0x3008
 #define PCIE_SOC_GLOBAL_RESET_V			1
@@ -121,6 +122,11 @@ struct ath12k_pci {
 	struct mhi_controller *mhi_ctrl;
 	/* Serialize firmware negotiation, WoW and teardown. */
 	struct mutex bw_lock;
+	enum ath12k_pm_owner bw_owner;
+	u64 bw_epoch;
+	u64 bw_cookie;
+	bool bw_has_db;
+	bool bw_entered;
 	bool bw_prepared;
 	bool bw_enabled;
 	bool bw_paused;

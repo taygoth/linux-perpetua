@@ -470,7 +470,10 @@ static int ath12k_mhi_pm_suspend(struct ath12k_pci *ab_pci)
 	int ret, i;
 
 	for (i = 0; ; i++) {
-		if (ab_pci->ab->suspend_keeps_link_always)
+		if (ab_pci->ab->hif.bw_managed)
+			ret = mhi_pm_fast_suspend_session(ab_pci->mhi_ctrl,
+							  ab_pci->bw_epoch);
+		else if (ab_pci->ab->suspend_keeps_link_always)
 			ret = mhi_pm_fast_suspend(ab_pci->mhi_ctrl);
 		else
 			ret = mhi_pm_suspend(ab_pci->mhi_ctrl);
@@ -484,6 +487,9 @@ static int ath12k_mhi_pm_suspend(struct ath12k_pci *ab_pci)
 
 static int ath12k_mhi_pm_resume(struct ath12k_pci *ab_pci)
 {
+	if (ab_pci->ab->hif.bw_managed)
+		return mhi_pm_fast_resume_session(ab_pci->mhi_ctrl, ab_pci->bw_epoch);
+
 	if (ab_pci->ab->suspend_keeps_link_always)
 		return mhi_pm_fast_resume(ab_pci->mhi_ctrl);
 
