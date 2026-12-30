@@ -97,7 +97,7 @@ static inline void ath12k_hif_get_ce_msi_idx(struct ath12k_base *ab, u32 ce_id,
 
 static inline void ath12k_hif_ce_irq_enable(struct ath12k_base *ab)
 {
-	if (ab->hif.ops->ce_irq_enable)
+	if (!READ_ONCE(ab->hif.io_blocked) && ab->hif.ops->ce_irq_enable)
 		ab->hif.ops->ce_irq_enable(ab);
 }
 
@@ -109,7 +109,8 @@ static inline void ath12k_hif_ce_irq_disable(struct ath12k_base *ab)
 
 static inline void ath12k_hif_irq_enable(struct ath12k_base *ab)
 {
-	ab->hif.ops->irq_enable(ab);
+	if (!READ_ONCE(ab->hif.io_blocked))
+		ab->hif.ops->irq_enable(ab);
 }
 
 static inline void ath12k_hif_irq_disable(struct ath12k_base *ab)

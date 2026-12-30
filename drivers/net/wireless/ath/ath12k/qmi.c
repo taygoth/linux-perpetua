@@ -4568,7 +4568,8 @@ static void ath12k_qmi_driver_event_work(struct work_struct *work)
 		list_del(&event->list);
 		spin_unlock(&qmi->event_lock);
 
-		if (test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags))
+		if (READ_ONCE(ab->hif.io_blocked) ||
+		    test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags))
 			goto skip;
 
 		switch (event->type) {

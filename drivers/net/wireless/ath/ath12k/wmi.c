@@ -392,6 +392,9 @@ static int ath12k_wmi_cmd_send_nowait(struct ath12k_wmi_pdev *wmi, struct sk_buf
 	struct wmi_cmd_hdr *cmd_hdr;
 	int ret;
 
+	if (READ_ONCE(ab->hif.io_blocked))
+		return -ENOTRECOVERABLE;
+
 	if (!skb_push(skb, sizeof(struct wmi_cmd_hdr)))
 		return -ENOMEM;
 

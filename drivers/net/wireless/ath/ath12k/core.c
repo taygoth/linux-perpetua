@@ -1613,7 +1613,8 @@ err_firmware_stop:
 			    gen, atomic_read(&ab->fw_generation));
 	} else {
 		ath12k_hif_bw_control(ab, ATH12K_BW_STOP);
-		ath12k_qmi_firmware_stop(ab);
+		if (!READ_ONCE(ab->hif.io_blocked))
+			ath12k_qmi_firmware_stop(ab);
 	}
 
 exit:
@@ -1881,6 +1882,10 @@ static void ath12k_core_restart(struct work_struct *work)
 	struct ath12k_hw *ah;
 	int ret, i;
 
+	/* FW_READY may have queued this before a terminal PM failure. */
+	if (READ_ONCE(ab->hif.io_blocked))
+		return;
+
 	ret = ath12k_core_reconfigure_on_crash(ab);
 	if (ret) {
 		ath12k_err(ab, "failed to reconfigure driver on crash recovery\n");
@@ -1969,6 +1974,10 @@ static void ath12k_core_reset(struct work_struct *work)
 	ath12k_dbg(ab, ATH12K_DBG_BOOT, "reset starting\n");
 
 	ath12k_hif_bw_control(ab, ATH12K_BW_STOP);
+	if (READ_ONCE(ab->hif.io_blocked)) {
+		atomic_dec(&ab->reset_count);
+		return;
+	}
 	ab->is_reset = true;
 	atomic_set(&ab->recovery_count, 0);
 

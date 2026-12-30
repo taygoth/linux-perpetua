@@ -990,6 +990,8 @@ struct ath12k_base {
 	struct {
 		enum ath12k_bus bus;
 		const struct ath12k_hif_ops *ops;
+		bool bw_managed;
+		bool io_blocked;
 	} hif;
 
 	struct {

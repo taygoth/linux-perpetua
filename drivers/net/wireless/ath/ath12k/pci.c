@@ -969,6 +969,20 @@ static void ath12k_pci_free_region(struct ath12k_pci *ab_pci)
 		pci_disable_device(pci_dev);
 }
 
+/* Never take bw_lock in the BW worker: STOP waits for it under that lock. */
+int ath12k_pci_block_io(struct ath12k_pci *p)
+{
+	struct ath12k_base *ab = p->ab;
+
+	WRITE_ONCE(ab->hif.io_blocked, true);
+	WRITE_ONCE(ab->wow.wake_armed, false);
+	set_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags);
+	if (p->mhi_ctrl)
+		mhi_bw_block_io(p->mhi_ctrl);
+
+	return -ENOTRECOVERABLE;
+}
+
 static bool ath12k_pci_bw_control(struct ath12k_base *ab, enum ath12k_bw_op op)
 {
 	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
@@ -1310,7 +1324,8 @@ void ath12k_pci_stop(struct ath12k_base *ab)
 
 	ath12k_pci_bw_control(ab, ATH12K_BW_STOP);
 
-	if (!test_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags))
+	if (READ_ONCE(ab->hif.io_blocked) ||
+	    !test_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags))
 		return;
 
 	ath12k_pci_ce_irq_disable_sync(ab);
@@ -1320,6 +1335,9 @@ void ath12k_pci_stop(struct ath12k_base *ab)
 int ath12k_pci_start(struct ath12k_base *ab)
 {
 	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
+
+	if (READ_ONCE(ab->hif.io_blocked))
+		return -ENOTRECOVERABLE;
 
 	set_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags);
 
@@ -1341,12 +1359,23 @@ u32 ath12k_pci_read32(struct ath12k_base *ab, u32 offset)
 	u32 val, window_start;
 	int ret = 0;
 
+	if (READ_ONCE(ab->hif.io_blocked))
+		return 0xffffffff;
+
 	/* for offset beyond BAR + 4K - 32, may
 	 * need to wakeup MHI to access.
 	 */
 	if (test_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags) &&
 	    offset >= ACCESS_ALWAYS_OFF && ab_pci->pci_ops->wakeup)
 		ret = ab_pci->pci_ops->wakeup(ab);
+
+	if (ab->hif.bw_managed && (ret || READ_ONCE(ab->hif.io_blocked))) {
+		/* A later RMW must not write back the failure sentinel. */
+		if (ret)
+			ath12k_pci_block_io(ab_pci);
+		val = 0xffffffff;
+		goto out;
+	}
 
 	if (offset < WINDOW_START) {
 		val = ioread32(ab->mem + offset);
@@ -1375,6 +1404,7 @@ u32 ath12k_pci_read32(struct ath12k_base *ab, u32 offset)
 		}
 	}
 
+out:
 	if (test_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags) &&
 	    offset >= ACCESS_ALWAYS_OFF && ab_pci->pci_ops->release &&
 	    !ret)
@@ -1389,12 +1419,21 @@ void ath12k_pci_write32(struct ath12k_base *ab, u32 offset, u32 value)
 	u32 window_start;
 	int ret = 0;
 
+	if (READ_ONCE(ab->hif.io_blocked))
+		return;
+
 	/* for offset beyond BAR + 4K - 32, may
 	 * need to wakeup MHI to access.
 	 */
 	if (test_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags) &&
 	    offset >= ACCESS_ALWAYS_OFF && ab_pci->pci_ops->wakeup)
 		ret = ab_pci->pci_ops->wakeup(ab);
+
+	/* During crash recovery force_wake can fail before MHI restarts.
+	 * Skip the write; unlike a failed read it cannot poison a later RMW.
+	 */
+	if (ab->hif.bw_managed && (ret || READ_ONCE(ab->hif.io_blocked)))
+		goto out;
 
 	if (offset < WINDOW_START) {
 		iowrite32(value, ab->mem + offset);
@@ -1423,6 +1462,7 @@ void ath12k_pci_write32(struct ath12k_base *ab, u32 offset, u32 value)
 		}
 	}
 
+out:
 	if (test_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags) &&
 	    offset >= ACCESS_ALWAYS_OFF && ab_pci->pci_ops->release &&
 	    !ret)
@@ -1510,6 +1550,9 @@ static void ath12k_pci_coredump_download(struct ath12k_base *ab)
 	size_t hdr_len = sizeof(*file_data);
 	void *buf;
 	u32 dump_seg_sz[FW_CRASH_DUMP_TYPE_MAX] = {};
+
+	if (READ_ONCE(ab->hif.io_blocked))
+		return;
 
 	ath12k_mhi_coredump(mhi_ctrl, false);
 
@@ -1615,6 +1658,8 @@ int ath12k_pci_power_up(struct ath12k_base *ab)
 	int ret;
 
 	ath12k_pci_bw_control(ab, ATH12K_BW_STOP);
+	if (READ_ONCE(ab->hif.io_blocked))
+		return -ENOTRECOVERABLE;
 
 	ab_pci->register_window = 0;
 	clear_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags);
@@ -1648,7 +1693,8 @@ void ath12k_pci_power_down(struct ath12k_base *ab, bool is_suspend)
 
 	ath12k_pci_bw_control(ab, ATH12K_BW_STOP);
 
-	if (!test_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags))
+	if (READ_ONCE(ab->hif.io_blocked) ||
+	    !test_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags))
 		return;
 
 	/* restore aspm in case firmware bootup fails */
@@ -1719,6 +1765,18 @@ static int ath12k_pci_pm_prepare(struct device *dev)
 				 dev_of_node(host->dev.parent);
 
 	return 0;
+}
+
+static bool ath12k_pci_begin_remove(struct ath12k_base *ab)
+{
+	ath12k_pci_bw_control(ab, ATH12K_BW_REMOVE);
+	if (!READ_ONCE(ab->hif.io_blocked))
+		return true;
+
+	/* FW_READY may still own NAPI. Do not dismantle a live datapath. */
+	set_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags);
+	ath12k_err(ab, "unsafe PCI link, host and DMA resources retained\n");
+	return false;
 }
 
 static int ath12k_pci_probe(struct pci_dev *pdev,
@@ -1856,7 +1914,8 @@ static int ath12k_pci_probe(struct pci_dev *pdev,
 	return 0;
 
 err_deinit_arch:
-	ath12k_pci_bw_control(ab, ATH12K_BW_REMOVE);
+	if (!ath12k_pci_begin_remove(ab))
+		return ret;
 	ab_pci->device_family_ops->arch_deinit(ab);
 
 err_free_irq:
@@ -1893,7 +1952,8 @@ static void ath12k_pci_remove(struct pci_dev *pdev)
 	struct ath12k_base *ab = pci_get_drvdata(pdev);
 	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
 
-	ath12k_pci_bw_control(ab, ATH12K_BW_REMOVE);
+	if (!ath12k_pci_begin_remove(ab))
+		return;
 
 	ath12k_pci_set_irq_affinity_hint(ab_pci, NULL);
 
@@ -1951,7 +2011,8 @@ static void ath12k_pci_shutdown(struct pci_dev *pdev)
 	struct ath12k_base *ab = pci_get_drvdata(pdev);
 	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
 
-	ath12k_pci_bw_control(ab, ATH12K_BW_REMOVE);
+	if (!ath12k_pci_begin_remove(ab))
+		return;
 
 	ath12k_pci_set_irq_affinity_hint(ab_pci, NULL);
 	ath12k_pci_hw_group_power_down(ab->ag);

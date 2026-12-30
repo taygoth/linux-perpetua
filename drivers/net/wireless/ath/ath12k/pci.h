@@ -180,6 +180,7 @@ void ath12k_pci_hif_ce_irq_enable(struct ath12k_base *ab);
 void ath12k_pci_hif_ce_irq_disable(struct ath12k_base *ab);
 void ath12k_pci_ext_irq_enable(struct ath12k_base *ab);
 void ath12k_pci_ext_irq_disable(struct ath12k_base *ab);
+int ath12k_pci_block_io(struct ath12k_pci *p);
 int ath12k_pci_hif_suspend(struct ath12k_base *ab);
 int ath12k_pci_hif_resume(struct ath12k_base *ab);
 void ath12k_pci_stop(struct ath12k_base *ab);

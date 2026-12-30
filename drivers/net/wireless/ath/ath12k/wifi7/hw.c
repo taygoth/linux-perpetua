@@ -1075,6 +1075,10 @@ static void ath12k_wifi7_mac_op_tx(struct ieee80211_hw *hw,
 	}
 
 	ar = arvif->ar;
+	if (READ_ONCE(ar->ab->hif.io_blocked)) {
+		ieee80211_free_txskb(hw, skb);
+		return;
+	}
 	skb_cb->link_id = link_id;
 	/*
 	 * as skb_cb is common currently for dp and mgmt tx processing

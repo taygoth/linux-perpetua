@@ -137,12 +137,30 @@ static char *ath12k_mhi_op_callback_to_str(enum mhi_callback reason)
 	}
 }
 
+/* PCI detach clears drvdata; do not redirect an old controller's
+ * callbacks to a subsequent ath12k instance.
+ */
+static struct ath12k_base *ath12k_mhi_owner(struct mhi_controller *ctrl)
+{
+	struct ath12k_base *ab = dev_get_drvdata(ctrl->cntrl_dev);
+
+	if (!ab || READ_ONCE(ath12k_pci_priv(ab)->mhi_ctrl) != ctrl ||
+	    READ_ONCE(ab->hif.io_blocked))
+		return NULL;
+
+	return ab;
+}
+
 static void ath12k_mhi_op_status_cb(struct mhi_controller *mhi_cntrl,
 				    enum mhi_callback cb)
 {
-	struct ath12k_base *ab = dev_get_drvdata(mhi_cntrl->cntrl_dev);
-	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
+	struct ath12k_base *ab = ath12k_mhi_owner(mhi_cntrl);
+	struct ath12k_pci *ab_pci;
 
+	if (!ab)
+		return;
+
+	ab_pci = ath12k_pci_priv(ab);
 	ath12k_dbg(ab, ATH12K_DBG_BOOT, "mhi notify status reason %s\n",
 		   ath12k_mhi_op_callback_to_str(cb));
 
@@ -157,7 +175,8 @@ static void ath12k_mhi_op_status_cb(struct mhi_controller *mhi_cntrl,
 			break;
 		}
 
-		if (!(test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags))) {
+		if (!READ_ONCE(ab->hif.io_blocked) &&
+		    !test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags)) {
 			set_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags);
 			set_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags);
 			queue_work(ab->workqueue_aux, &ab->reset_work);
@@ -174,6 +193,11 @@ static int ath12k_mhi_op_read_reg(struct mhi_controller *mhi_cntrl,
 				  void __iomem *addr,
 				  u32 *out)
 {
+	struct ath12k_base *ab = ath12k_mhi_owner(mhi_cntrl);
+
+	if (!ab)
+		return -ENOTRECOVERABLE;
+
 	*out = readl(addr);
 
 	return 0;
@@ -183,13 +207,26 @@ static void ath12k_mhi_op_write_reg(struct mhi_controller *mhi_cntrl,
 				    void __iomem *addr,
 				    u32 val)
 {
-	writel(val, addr);
+	struct ath12k_base *ab = ath12k_mhi_owner(mhi_cntrl);
+
+	if (ab)
+		writel(val, addr);
 }
 
 static int ath12k_mhi_op_bw_scale(struct mhi_controller *mhi_ctrl,
 				  u8 speed, u8 width)
 {
-	return pcie_bw_scale(to_pci_dev(mhi_ctrl->cntrl_dev), speed, width);
+	struct ath12k_base *ab = ath12k_mhi_owner(mhi_ctrl);
+	int ret;
+
+	if (!ab)
+		return -ENOTRECOVERABLE;
+
+	ret = pcie_bw_scale(to_pci_dev(mhi_ctrl->cntrl_dev), speed, width);
+	if (ab->hif.bw_managed && ret == -ENOTRECOVERABLE)
+		return ath12k_pci_block_io(ath12k_pci_priv(ab));
+
+	return ret;
 }
 
 int ath12k_mhi_register(struct ath12k_pci *ab_pci)
@@ -458,6 +495,9 @@ static int ath12k_mhi_set_state(struct ath12k_pci *ab_pci,
 {
 	struct ath12k_base *ab = ab_pci->ab;
 	int ret;
+
+	if (READ_ONCE(ab->hif.io_blocked))
+		return -ENOTRECOVERABLE;
 
 	ret = ath12k_mhi_check_state_bit(ab_pci, mhi_state);
 	if (ret)
