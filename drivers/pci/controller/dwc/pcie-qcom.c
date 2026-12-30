@@ -441,6 +441,26 @@ struct qcom_bw_slot {
 	bool failed;
 };
 
+static void qcom_bw_arm(struct qcom_bw_slot *slot, struct pci_dev *ep,
+			u16 saved, u64 *cookie)
+{
+	slot->ep = pci_dev_get(ep);
+	slot->saved = saved;
+	*cookie = ++slot->serial;
+}
+
+static bool qcom_bw_match(struct qcom_bw_slot *slot, struct pci_dev *ep, u64 cookie)
+{
+	return cookie && slot->serial == cookie && slot->ep == ep;
+}
+
+static void qcom_bw_release(struct qcom_bw_slot *slot)
+{
+	pci_dev_put(slot->ep);
+	slot->ep = NULL;
+	slot->saved = 0;
+}
+
 struct qcom_pcie {
 	struct dw_pcie *pci;
 	void __iomem *parf;			/* DT parf */
@@ -3536,12 +3556,8 @@ static struct pci_ops qcom_cesta_blocked_ops = {
 	.write = pci_generic_config_write,
 };
 
-/*
- * System noirq: the children and the threaded global IRQ are quiesced.
- * Drain config cycles and close both buses under the same PCI lock. Do not
- * replace another driver's ops or allow a switch below the Root Port.
- */
-static int qcom_cesta_block(struct qcom_pcie *pcie)
+/* Both noirq and live transactions hold pci_bus_sem for the topology. */
+static int qcom_cesta_block(struct qcom_pcie *pcie, bool live)
 {
 	struct dw_pcie_rp *pp = &pcie->pci->pp;
 	struct pci_bus *root = pp->bridge->bus, *child;
@@ -3552,12 +3568,15 @@ static int qcom_cesta_block(struct qcom_pcie *pcie)
 	if (IS_ENABLED(CONFIG_PCI_LOCKLESS_CONFIG) || pp->use_imsi_rx || pp->ecam_enabled)
 		return -EOPNOTSUPP;
 
-	down_read(&pci_bus_sem);
+	lockdep_assert_held_read(&pci_bus_sem);
 	if (!list_is_singular(&root->children))
-		goto out;
+		return -EBUSY;
 	child = list_first_entry(&root->children, struct pci_bus, node);
 	if (!list_empty(&child->children) || !list_is_singular(&child->devices))
-		goto out;
+		return -EBUSY;
+	if (!live && pcie->managed &&
+	    list_first_entry(&child->devices, struct pci_dev, bus_list) != pcie->slot.ep)
+		return -EBUSY;
 
 	raw_spin_lock_irqsave(&pci_lock, flags);
 	if (root->ops == pp->bridge->ops && child->ops == pp->bridge->child_ops) {
@@ -3568,8 +3587,7 @@ static int qcom_cesta_block(struct qcom_pcie *pcie)
 		ret = 0;
 	}
 	raw_spin_unlock_irqrestore(&pci_lock, flags);
-out:
-	up_read(&pci_bus_sem);
+
 	return ret;
 }
 
@@ -3611,6 +3629,16 @@ static int qcom_cesta_mark_broken(struct qcom_pcie *pcie, int error)
 		dev_err(dev, "Failed to release CLKREQ wake route\n");
 	dev_err(dev, "CESTA: host access not confirmed: %d\n", error);
 	return error;
+}
+
+/* The bandwidth callback already holds pci_bus_sem and reset_lock. */
+static int qcom_cesta_fail(struct qcom_pcie *pcie, int error)
+{
+	/* Drain PCI config cycles, not BAR accesses or autonomous traffic. */
+	if (qcom_cesta_block(pcie, true))
+		dev_err(pcie->pci->dev, "Failed to isolate live PCI config access\n");
+
+	return qcom_cesta_mark_broken(pcie, error);
 }
 
 static int qcom_cesta_step(struct qcom_pcie *pcie, enum crm_step step,
@@ -3661,16 +3689,21 @@ static int qcom_cesta_wait_link(struct qcom_pcie *pcie, u16 *lnksta)
 	return 0;
 }
 
-static int qcom_cesta_confirm(struct qcom_pcie *pcie)
+static int qcom_cesta_confirm_perf(struct qcom_pcie *pcie, u32 perf)
 {
 	struct qcom_cesta *cesta = pcie->cesta;
 	int ret;
 
-	ret = crm_hw_check_d0(cesta->crm, cesta->perf);
+	ret = crm_hw_check_d0(cesta->crm, perf);
 	if (ret)
 		return ret;
 
 	return dev_pm_genpd_check_hwmode_on(pcie->pci->dev, cesta->hwmode);
+}
+
+static int qcom_cesta_confirm(struct qcom_pcie *pcie)
+{
+	return qcom_cesta_confirm_perf(pcie, pcie->cesta->perf);
 }
 
 static int qcom_pcie_speed_status(struct pci_dev *port, u16 target, u8 requested_width,
@@ -3707,6 +3740,11 @@ static bool qcom_pcie_speed_available(struct qcom_pcie *pcie, struct pci_dev *po
 	    (!pcie->use_pm_opp && !pcie->icc_mem))
 		return false;
 
+	if (pcie->managed && (!cesta || !cesta->running || cesta->released ||
+			      cesta->opp_off || cesta->mapped || cesta->bw_off ||
+			      cesta->clks_off || !pcie->use_pm_opp))
+		return false;
+
 	return !cesta || !(cesta->broken || cesta->held || cesta->child ||
 			   cesta->start_pending || cesta->off_pending || cesta->return_pending);
 }
@@ -3720,9 +3758,157 @@ static bool qcom_pcie_link_speed_ready(struct pci_dev *port)
 	if (!pcie || !mutex_trylock(&pcie->reset_lock))
 		return false;
 
-	ready = qcom_pcie_speed_available(pcie, port);
+	ready = !pcie->slot.ep && qcom_pcie_speed_available(pcie, port);
 	mutex_unlock(&pcie->reset_lock);
 	return ready;
+}
+
+/* An RP link sample alone cannot establish endpoint reachability. */
+static bool qcom_bw_lost(struct pci_dev *port, struct pci_dev *ep)
+{
+	return pci_channel_offline(port) || pci_channel_offline(ep) ||
+	       READ_ONCE(port->current_state) != PCI_D0 || READ_ONCE(ep->current_state) != PCI_D0;
+}
+
+static int qcom_bw_read(struct pci_dev *port, struct pci_dev *ep, u16 *speed, u8 *width)
+{
+	u16 status, ctl;
+
+	if (qcom_bw_lost(port, ep) ||
+	    pcie_capability_read_word(port, PCI_EXP_LNKSTA, &status) ||
+	    status == 0xffff || !(status & PCI_EXP_LNKSTA_DLLLA) ||
+	    (status & PCI_EXP_LNKSTA_LT) || qcom_bw_lost(port, ep) ||
+	    pcie_capability_read_word(port, PCI_EXP_LNKCTL2, &ctl) || ctl == 0xffff ||
+	    qcom_bw_lost(port, ep) ||
+	    !qcom_bw_sample(status, FIELD_GET(PCI_EXP_LNKCTL2_TLS, ctl), 3))
+		return -ENOTRECOVERABLE;
+
+	*speed = FIELD_GET(PCI_EXP_LNKSTA_CLS, status);
+	*width = FIELD_GET(PCI_EXP_LNKSTA_NLW, status);
+	return 0;
+}
+
+/* The backend checks the map. Check the actual domain owner on both sides. */
+static int qcom_bw_d0(struct qcom_pcie *pcie, u32 perf)
+{
+	struct qcom_cesta *cesta = pcie->cesta;
+	u32 old = cesta->perf;
+	int ret;
+
+	if (qcom_cesta_confirm(pcie))
+		return -ENOTRECOVERABLE;
+	if (old == perf)
+		return 0;
+
+	if (perf > old) {
+		ret = qcom_bw_apply_opp(pcie, perf, true);
+		if (ret)
+			return ret;
+	}
+
+	if (crm_hw_change_d0(cesta->crm, old, perf) ||
+	    qcom_cesta_confirm_perf(pcie, perf))
+		return -ENOTRECOVERABLE;
+
+	if (perf < old && qcom_bw_set_opp(pcie, perf))
+		return -ENOTRECOVERABLE;
+	cesta->perf = perf;
+
+	return 0;
+}
+
+/*
+ * Prepare the AP vote and D0 before allowing Gen3, settle only
+ * after a checked low target. Never issue a second command on ambiguity.
+ */
+static int qcom_bw_transact(struct qcom_pcie *pcie, struct pci_dev *port,
+			    struct pci_dev *ep, u16 target, u8 width, bool use_lt,
+			    int (*change)(struct pci_dev *, u16, u8, bool),
+			    enum pcie_bw_op op, u64 *cookie)
+{
+	struct qcom_bw_slot *slot = &pcie->slot;
+	u32 old = pcie->cesta->perf;
+	u16 saved, actual;
+	u8 lanes;
+	int ret;
+
+	if (op == PCIE_BW_RESTORE) {
+		if (!cookie || !qcom_bw_match(slot, ep, *cookie))
+			return -ESTALE;
+		target = slot->saved;
+	} else if (slot->ep) {
+		return -EBUSY;
+	} else if (op == PCIE_BW_LIMIT) {
+		if (!cookie || *cookie || target || width || slot->serial == U64_MAX)
+			return -EINVAL;
+	} else if (op != PCIE_BW_SET || !target || target > 3 || !width || width > 2) {
+		return -EINVAL;
+	}
+
+	if (qcom_cesta_confirm(pcie) || qcom_bw_read(port, ep, &saved, &lanes) ||
+	    old != CRM_PERF_GEN(saved == 3 ? 3 : 2) ||
+	    (op == PCIE_BW_RESTORE && saved > 2))
+		return -ENOTRECOVERABLE;
+	if (op == PCIE_BW_SET && lanes != width)
+		return -EAGAIN;
+	/* DRV supports up to Gen2; never raise the link for suspend. */
+	if (op == PCIE_BW_LIMIT)
+		target = saved > 2 ? 2 : saved;
+
+	if (target == 3) {
+		ret = qcom_bw_d0(pcie, CRM_PERF_GEN(3));
+		if (ret == -EAGAIN)
+			goto verify_saved;
+		if (ret)
+			return ret;
+	}
+
+	ret = change(port, target, op == PCIE_BW_SET ? width : 0, use_lt);
+	if (ret == -ENOTRECOVERABLE || qcom_bw_lost(port, ep) ||
+	    qcom_cesta_confirm(pcie) || qcom_bw_read(port, ep, &actual, &lanes))
+		return -ENOTRECOVERABLE;
+	if (!ret && (actual != target || (op == PCIE_BW_SET && lanes != width)))
+		ret = -EAGAIN;
+	if (!ret && target <= 2)
+		ret = qcom_bw_d0(pcie, CRM_PERF_GEN(2));
+	if (ret == -ENOTRECOVERABLE || qcom_bw_lost(port, ep))
+		return -ENOTRECOVERABLE;
+	if (ret)
+		goto rollback;
+
+	if (qcom_bw_read(port, ep, &actual, &lanes) || actual != target)
+		return -ENOTRECOVERABLE;
+	if (op == PCIE_BW_LIMIT)
+		qcom_bw_arm(slot, ep, saved, cookie);
+	else if (op == PCIE_BW_RESTORE)
+		qcom_bw_release(slot);
+	else if (lanes != width) {
+		ret = -EAGAIN;
+		goto rollback;
+	}
+
+	return 0;
+
+rollback:
+	/* A late width mismatch can follow a completed downvote. */
+	if ((saved == 3 ? qcom_bw_d0(pcie, old) : qcom_cesta_confirm(pcie)) ||
+	    qcom_bw_lost(port, ep))
+		return -ENOTRECOVERABLE;
+	if (actual != saved && (change(port, saved, 0, use_lt) || qcom_bw_lost(port, ep)))
+		return -ENOTRECOVERABLE;
+
+	/* Check the restored speed before dropping the Gen3 vote. */
+	if (pcie->cesta->perf != old &&
+	    (qcom_bw_read(port, ep, &actual, &lanes) || actual != saved ||
+	     qcom_bw_d0(pcie, old)))
+		return -ENOTRECOVERABLE;
+
+verify_saved:
+	if (qcom_cesta_confirm(pcie) || pcie->cesta->perf != old ||
+	    qcom_bw_read(port, ep, &actual, &lanes) || actual != saved)
+		return -ENOTRECOVERABLE;
+
+	return ret;
 }
 
 /* The caller holds the PCI bus read, bandwidth and ASPM locks, in order. */
@@ -3736,13 +3922,29 @@ static int qcom_pcie_change_link_speed(struct pci_dev *port, struct pci_dev *ep,
 	struct qcom_cesta *cesta = pcie->cesta;
 	int ret, status;
 
-	if (op != PCIE_BW_SET || !ep || pci_upstream_bridge(ep) != port ||
-	    !target || target > 2)
-		return -EINVAL;
+	if (!ep || pci_upstream_bridge(ep) != port)
+		return pcie->managed ? -ENOTRECOVERABLE : -EINVAL;
 
 	guard(mutex)(&pcie->reset_lock);
 	if (!qcom_pcie_speed_available(pcie, port) || ep->current_state != PCI_D0)
-		return -EBUSY;
+		return pcie->managed ? -ENOTRECOVERABLE : -EBUSY;
+
+	if (pcie->managed) {
+		if (pcie->slot.failed || qcom_bw_lost(port, ep))
+			return -ENOTRECOVERABLE;
+		ret = qcom_bw_transact(pcie, port, ep, target, requested_width,
+				       use_lt, change, op, cookie);
+		if (qcom_bw_lost(port, ep))
+			ret = -ENOTRECOVERABLE;
+		if (ret && op == PCIE_BW_RESTORE && cookie &&
+		    qcom_bw_match(&pcie->slot, ep, *cookie))
+			pcie->slot.failed = true;
+		if (ret == -ENOTRECOVERABLE)
+			return qcom_cesta_fail(pcie, ret);
+		return ret;
+	}
+	if (op != PCIE_BW_SET || !target || target > 2)
+		return -EINVAL;
 
 	if (cesta && cesta->running) {
 		ret = qcom_cesta_confirm(pcie);
@@ -4022,7 +4224,9 @@ static int qcom_cesta_suspend_noirq(struct qcom_pcie *pcie)
 		return -EOPNOTSUPP;
 
 	/* Quiesce config before changing ownership, with link IRQs suspended. */
-	ret = qcom_cesta_block(pcie);
+	down_read(&pci_bus_sem);
+	ret = qcom_cesta_block(pcie, false);
+	up_read(&pci_bus_sem);
 	if (ret)
 		return ret;
 	ret = qcom_cesta_confirm(pcie);
