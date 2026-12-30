@@ -447,6 +447,7 @@ struct qcom_pcie {
 	int wake_irq;
 	bool wake_armed;
 	struct mutex reset_lock;
+	bool managed;
 	bool speed_ready;
 	bool speed_suspended;
 	bool reset_failed;
@@ -2503,19 +2504,22 @@ static irqreturn_t qcom_pcie_global_irq_thread(int irq, void *data)
 	struct pci_dev *port;
 	unsigned long status;
 
-	if (pcie->cesta && (pcie->cesta->broken || pcie->cesta->child))
+	/* Serialize admission, PARF access and the blocker with live relevels. */
+	mutex_lock(&pcie->reset_lock);
+	if ((pcie->cesta && (pcie->cesta->broken || pcie->cesta->child)) ||
+	    (pcie->managed && pcie->speed_suspended)) {
+		mutex_unlock(&pcie->reset_lock);
 		return IRQ_HANDLED;
+	}
 
 	status = readl_relaxed(pcie->parf + PARF_INT_ALL_STATUS);
-
 	writel_relaxed(status, pcie->parf + PARF_INT_ALL_CLEAR);
-
-	if (test_and_clear_bit(INT_ALL_LINK_DOWN, &status)) {
-		dev_dbg(dev, "Received Link down event\n");
-
-		mutex_lock(&pcie->reset_lock);
+	if (test_bit(INT_ALL_LINK_DOWN, &status))
 		qcom_pcie_enable_outbound_blocker(pcie);
-		mutex_unlock(&pcie->reset_lock);
+	mutex_unlock(&pcie->reset_lock);
+
+	if (test_bit(INT_ALL_LINK_DOWN, &status)) {
+		dev_dbg(dev, "Received Link down event\n");
 
 		for_each_pci_bridge(port, pp->bridge->bus) {
 			if (pci_pcie_type(port) == PCI_EXP_TYPE_ROOT_PORT)
@@ -2966,6 +2970,33 @@ static int qcom_pcie_probe(struct platform_device *pdev)
 			pcie->wake_irq = irq;
 	}
 
+	/* No fallible IRQ setup after CESTA START, including on DT2. */
+	irq = platform_get_irq_byname_optional(pdev, "global");
+	if (irq == -EPROBE_DEFER) {
+		ret = irq;
+		goto err_phy_exit;
+	}
+	if (irq > 0) {
+		const char *name;
+
+		name = devm_kasprintf(dev, GFP_KERNEL, "qcom_pcie_global_irq%d",
+				      of_get_pci_domain_nr(dev->of_node));
+		if (!name) {
+			ret = -ENOMEM;
+			goto err_phy_exit;
+		}
+
+		ret = devm_request_threaded_irq(&pdev->dev, irq, NULL,
+						qcom_pcie_global_irq_thread,
+						IRQF_ONESHOT | IRQF_NO_AUTOEN,
+						name, pcie);
+		if (ret) {
+			dev_err_probe(&pdev->dev, ret,
+				      "Failed to request Global IRQ\n");
+			goto err_phy_exit;
+		}
+	}
+
 	ret = dw_pcie_host_init(pp);
 	if (!ret && pcie->drv_id >= 0)
 		pp->bridge->suspend_keeps_link = 1;
@@ -2974,40 +3005,23 @@ static int qcom_pcie_probe(struct platform_device *pdev)
 		goto err_phy_exit;
 	}
 
-	irq = platform_get_irq_byname_optional(pdev, "global");
-	if (irq > 0) {
-		const char *name;
-
-		name = devm_kasprintf(dev, GFP_KERNEL, "qcom_pcie_global_irq%d",
-				      pci_domain_nr(pp->bridge->bus));
-		if (!name) {
-			ret = -ENOMEM;
-			goto err_host_deinit;
-		}
-
-		ret = devm_request_threaded_irq(&pdev->dev, irq, NULL,
-						qcom_pcie_global_irq_thread,
-						IRQF_ONESHOT, name, pcie);
-		if (ret) {
-			dev_err_probe(&pdev->dev, ret,
-				      "Failed to request Global IRQ\n");
-			goto err_host_deinit;
-		}
-
-		writel_relaxed(PARF_INT_ALL_LINK_DOWN | PARF_INT_MSI_DEV_0_7,
-				pcie->parf + PARF_INT_ALL_MASK);
-
-		pcie->global_irq = irq;
-	}
-
-	/* Enumeration precedes CESTA startup and the initial link vote. */
-	if (pp->bridge->change_link_speed) {
+	/* A managed child may already have failed a live speed change. */
+	{
 		guard(mutex)(&pcie->reset_lock);
 
-		ret = qcom_pcie_icc_opp_update(pcie);
-		pcie->speed_ready = !ret;
-	} else {
-		qcom_pcie_icc_opp_update(pcie);
+		if (pcie->cesta && pcie->cesta->broken)
+			return 0;
+		if (irq > 0) {
+			writel_relaxed(PARF_INT_ALL_LINK_DOWN | PARF_INT_MSI_DEV_0_7,
+				       pcie->parf + PARF_INT_ALL_MASK);
+			pcie->global_irq = irq;
+			enable_irq(irq);
+		}
+		if (!pcie->managed) {
+			ret = qcom_pcie_icc_opp_update(pcie);
+			if (pp->bridge->change_link_speed)
+				pcie->speed_ready = !ret;
+		}
 	}
 
 	/*
@@ -3019,8 +3033,6 @@ static int qcom_pcie_probe(struct platform_device *pdev)
 
 	return 0;
 
-err_host_deinit:
-	dw_pcie_host_deinit(pp);
 err_phy_exit:
 	list_for_each_entry_safe(port, tmp_port, &pcie->ports, list) {
 		list_for_each_entry_safe(perst, tmp_perst, &port->perst, list)
