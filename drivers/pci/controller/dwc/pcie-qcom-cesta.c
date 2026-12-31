@@ -628,6 +628,16 @@ static int qcom_cesta_confirm(struct qcom_pcie *pcie)
 	return qcom_cesta_confirm_perf(pcie, pcie->cesta->perf);
 }
 
+int qcom_cesta_check_retained(struct qcom_pcie *pcie, u16 speed)
+{
+	struct qcom_cesta *cesta = pcie->cesta;
+
+	if (!cesta || cesta->state != CESTA_ACTIVE ||
+	    cesta->perf != CRM_PERF_GEN(max_t(u16, speed, 2)))
+		return -EIO;
+	return qcom_cesta_confirm(pcie);
+}
+
 /* Restore only the resources that entry attempted to release. */
 static int qcom_cesta_reclaim(struct qcom_pcie *pcie, bool abort)
 {

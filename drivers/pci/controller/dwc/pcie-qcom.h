@@ -97,6 +97,12 @@ struct qcom_pcie {
 	int wake_irq;
 	bool wake_armed;
 	struct mutex reset_lock;
+	/* One retained link, serialized by reset_lock. */
+	struct pci_dev *bw_ep;
+	u64 bw_serial;
+	u16 bw_speed;
+	u8 bw_width;
+	bool bw_lost;
 	bool speed_ready;
 	bool speed_suspended;
 	bool reset_failed;
@@ -106,6 +112,7 @@ struct qcom_pcie {
 };
 
 int qcom_pcie_set_max_opp(struct device *dev);
+int qcom_pcie_cover_retained(struct qcom_pcie *pcie);
 int qcom_pcie_vote_from_status(struct qcom_pcie *pcie, u16 status);
 
 #endif

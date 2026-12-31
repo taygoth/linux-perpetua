@@ -1875,6 +1875,11 @@ static int qcom_pcie_set_link_vote(struct qcom_pcie *pcie, u32 speed, u32 width)
 	return qcom_pcie_apply_vote(pcie, speed, width, false);
 }
 
+int qcom_pcie_cover_retained(struct qcom_pcie *pcie)
+{
+	return qcom_pcie_apply_vote(pcie, 2, 2, true);
+}
+
 int qcom_pcie_vote_from_status(struct qcom_pcie *pcie, u16 status)
 {
 	u32 width, speed;
@@ -1927,6 +1932,27 @@ int qcom_pcie_set_max_opp(struct device *dev)
 	return ret;
 }
 
+static void qcom_pcie_drop_bw(struct qcom_pcie *pcie)
+{
+	struct pci_dev *ep = pcie->bw_ep;
+
+	lockdep_assert_held(&pcie->reset_lock);
+	if (!ep)
+		return;
+	clear_bit(PCI_LINK_BW_RESERVED, &pci_upstream_bridge(ep)->priv_flags);
+	pcie->bw_ep = NULL;
+	pci_dev_put(ep);
+}
+
+static void qcom_pcie_invalidate_bw(struct qcom_pcie *pcie)
+{
+	lockdep_assert_held(&pcie->reset_lock);
+	if (pcie->bw_ep) {
+		pcie->bw_lost = true;
+		qcom_pcie_drop_bw(pcie);
+	}
+}
+
 /*
  * Qcom PCIe controllers only support one Root Port per controller instance. So
  * this function ignores the 'pci_dev' associated with the Root Port and just
@@ -1948,6 +1974,9 @@ static int qcom_pcie_reset_root_port(struct pci_host_bridge *bridge,
 		return -EIO;
 	if (pcie->pm_transition || pci->suspended || pcie->drv_active)
 		return -EBUSY;
+
+	/* Recovery owns the link. A previous PM owner cannot restore it. */
+	qcom_pcie_invalidate_bw(pcie);
 
 	ret = qcom_cesta_take_core(pcie);
 	if (ret)
@@ -2096,6 +2125,7 @@ static irqreturn_t qcom_pcie_global_irq_thread(int irq, void *data)
 			return IRQ_HANDLED;
 
 		qcom_pcie_enable_outbound_blocker(pcie);
+		qcom_pcie_invalidate_bw(pcie);
 	}
 
 	/* Recovery can call qcom_pcie_reset_root_port() and take reset_lock. */
@@ -2930,13 +2960,13 @@ static bool qcom_pcie_at_speed(const struct qcom_pcie_link_sample *link, u16 spe
 }
 
 static int qcom_pcie_verify_link(struct pci_dev *port, struct pci_dev *ep,
-				 u16 speed, u8 width)
+				 u16 speed, u8 width, bool retained)
 {
 	struct qcom_pcie_link_sample link;
 
 	if (qcom_pcie_sample_link(port, ep, 3, &link) ||
 	    !qcom_pcie_at_speed(&link, speed) || link.width != width ||
-	    !pci_device_is_present(ep))
+	    (!retained && !pci_device_is_present(ep)))
 		return -ENOTRECOVERABLE;
 
 	return 0;
@@ -2944,14 +2974,14 @@ static int qcom_pcie_verify_link(struct pci_dev *port, struct pci_dev *ep,
 
 /* The Gen3 OPP still covers the link until the last successful check. */
 static int qcom_pcie_lower_vote(struct qcom_pcie *pcie, struct pci_dev *port,
-				struct pci_dev *ep, u16 speed, u8 width)
+				struct pci_dev *ep, u16 speed, u8 width, bool retained)
 {
 	int ret;
 
 	ret = qcom_cesta_set_perf(pcie, 2);
 	if (ret)
 		return ret;
-	if (qcom_pcie_verify_link(port, ep, speed, width)) {
+	if (qcom_pcie_verify_link(port, ep, speed, width, retained)) {
 		/* Only a verified downvote can be followed by a new request. */
 		qcom_cesta_set_perf(pcie, 3);
 		return -ENOTRECOVERABLE;
@@ -2961,31 +2991,38 @@ static int qcom_pcie_lower_vote(struct qcom_pcie *pcie, struct pci_dev *port,
 
 /* Keep full-width coverage until both the negotiated and target speeds agree. */
 static int qcom_pcie_bw_transact(struct qcom_pcie *pcie, struct pci_dev *port,
-				 struct pci_dev *ep, u16 target, u8 width, bool use_lt,
+				 struct pci_dev *ep, u16 target, u8 width,
+				 const struct qcom_pcie_link_sample *expected,
 				 int (*change)(struct pci_dev *, u16, u8), u16 limit)
 {
 	struct qcom_pcie_link_sample saved, link;
+	bool retained = !!expected;
 	bool managed = limit == 3;
+	u16 sample_limit = retained ? 3 : limit;
 	u32 cover;
 	int ret, err;
 
 	lockdep_assert_held(&pcie->reset_lock);
-	if (limit < 2 || limit > 3 || !target || target > limit || !width || !use_lt)
+	if (limit < 2 || limit > 3 || !target || target > limit || !width)
 		return -EINVAL;
 	ret = qcom_cesta_check_speed(pcie);
 	if (ret)
-		return managed ? -ENOTRECOVERABLE : ret;
-	ret = qcom_pcie_sample_link(port, ep, limit, &saved);
+		return managed || retained ? -ENOTRECOVERABLE : ret;
+	ret = qcom_pcie_sample_link(port, ep, sample_limit, &saved);
 	if (ret)
-		return managed ? -ENOTRECOVERABLE : ret;
-	if (managed && (saved.speed != saved.target || !pci_device_is_present(ep)))
+		return managed || retained ? -ENOTRECOVERABLE : ret;
+	if (managed && (saved.speed != saved.target || (!retained && !pci_device_is_present(ep))))
+		return -ENOTRECOVERABLE;
+	/* Never derive coverage from a different link than the PM snapshot. */
+	if (expected && (saved.speed != expected->speed || saved.target != expected->target ||
+			 saved.width != expected->width))
 		return -ENOTRECOVERABLE;
 	/* A nonzero width is a constraint, not a request to resize. */
 	if (saved.width != width)
 		return -EAGAIN;
 
 	cover = max_t(u32, 2, max(saved.speed, target));
-	ret = qcom_pcie_apply_vote(pcie, cover, 2, managed);
+	ret = qcom_pcie_apply_vote(pcie, cover, 2, managed || retained);
 	if (ret)
 		return ret;
 	if (managed) {
@@ -2993,16 +3030,16 @@ static int qcom_pcie_bw_transact(struct qcom_pcie *pcie, struct pci_dev *port,
 		if (ret)
 			return ret;
 	}
-	if (!qcom_pcie_bw_live(port, ep) || (managed && !pci_device_is_present(ep)))
-		return managed ? -ENOTRECOVERABLE : -ENODEV;
+	if (!qcom_pcie_bw_live(port, ep) || (managed && !retained && !pci_device_is_present(ep)))
+		return managed || retained ? -ENOTRECOVERABLE : -ENODEV;
 
 	ret = change(port, target, saved.width);
 	if (ret == -ENOTRECOVERABLE)
 		return ret;
-	err = qcom_pcie_sample_link(port, ep, limit, &link);
+	err = qcom_pcie_sample_link(port, ep, sample_limit, &link);
 	if (err)
-		return managed ? -ENOTRECOVERABLE : (ret ?: err);
-	if (!managed) {
+		return managed || retained ? -ENOTRECOVERABLE : (ret ?: err);
+	if (!managed && !retained) {
 		/* Fixed D0: retain the covering vote on any failure. */
 		if (!ret && (link.speed != target || link.width != width))
 			ret = -EAGAIN;
@@ -3011,7 +3048,7 @@ static int qcom_pcie_bw_transact(struct qcom_pcie *pcie, struct pci_dev *port,
 		return qcom_pcie_set_link_vote(pcie, target, width);
 	}
 
-	if (link.speed > cover || link.target > cover || !pci_device_is_present(ep))
+	if (link.speed > cover || link.target > cover || (!retained && !pci_device_is_present(ep)))
 		return -ENOTRECOVERABLE;
 	if (!ret && (!qcom_pcie_at_speed(&link, target) || link.width != width))
 		ret = -EAGAIN;
@@ -3021,23 +3058,23 @@ static int qcom_pcie_bw_transact(struct qcom_pcie *pcie, struct pci_dev *port,
 	if (target >= 3 || cover == 2)
 		return qcom_cesta_check_speed(pcie) ? -ENOTRECOVERABLE : 0;
 
-	ret = qcom_pcie_lower_vote(pcie, port, ep, target, width);
+	ret = qcom_pcie_lower_vote(pcie, port, ep, target, width, retained);
 	if (!ret || ret == -ENOTRECOVERABLE)
 		return ret;
 
 restore:
 	/* A failed precheck must have left the high D0 vote intact. */
 	if (qcom_cesta_check_speed(pcie) ||
-	    qcom_pcie_sample_link(port, ep, limit, &link) ||
-	    link.speed > cover || link.target > cover || !pci_device_is_present(ep))
+	    qcom_pcie_sample_link(port, ep, sample_limit, &link) ||
+	    link.speed > cover || link.target > cover || (!retained && !pci_device_is_present(ep)))
 		return -ENOTRECOVERABLE;
 	/* bwctrl also repairs TLS when CLS already equals the old speed. */
 	if (!qcom_pcie_at_speed(&link, saved.speed) && change(port, saved.speed, saved.width))
 		return -ENOTRECOVERABLE;
-	if (qcom_pcie_verify_link(port, ep, saved.speed, saved.width))
+	if (qcom_pcie_verify_link(port, ep, saved.speed, saved.width, retained))
 		return -ENOTRECOVERABLE;
 	if (saved.speed < 3 && cover > 2 &&
-	    qcom_pcie_lower_vote(pcie, port, ep, saved.speed, saved.width))
+	    qcom_pcie_lower_vote(pcie, port, ep, saved.speed, saved.width, retained))
 		return -ENOTRECOVERABLE;
 	return ret;
 }
@@ -3046,6 +3083,7 @@ restore:
 static bool qcom_pcie_speed_available(struct qcom_pcie *pcie, struct pci_dev *port)
 {
 	if (!pcie->speed_ready || pcie->speed_suspended || pcie->reset_failed ||
+	    pcie->pm_transition || pcie->reset_unpowered ||
 	    pcie->pci->suspended || pcie->drv_active || port->current_state != PCI_D0 ||
 	    (!pcie->use_pm_opp && !pcie->icc_mem))
 		return false;
@@ -3062,12 +3100,84 @@ static bool qcom_pcie_link_speed_ready(struct pci_dev *port)
 	if (!pcie || !mutex_trylock(&pcie->reset_lock))
 		return false;
 
-	ready = qcom_pcie_speed_available(pcie, port);
+	ready = !pcie->bw_ep && qcom_pcie_speed_available(pcie, port);
 	mutex_unlock(&pcie->reset_lock);
 	return ready;
 }
 
-/* The caller holds the PCI bus read, bandwidth and ASPM locks, in order. */
+static int qcom_pcie_pm_speed(struct qcom_pcie *pcie, struct pci_dev *port,
+			      struct pci_dev *ep, enum pcie_bw_op op, u64 *cookie,
+			      int (*change)(struct pci_dev *, u16, u8))
+{
+	struct qcom_pcie_link_sample link;
+	u16 limit = pcie->pci->max_link_speed;
+	u16 target;
+	int ret;
+
+	lockdep_assert_held(&pcie->reset_lock);
+	if (!cookie)
+		return -EINVAL;
+	if (op == PCIE_BW_LIMIT) {
+		if (pcie->bw_ep || *cookie)
+			return -EBUSY;
+		if (pcie->bw_serial == U64_MAX)
+			return -EOVERFLOW;
+	} else {
+		if (pcie->bw_ep != ep || *cookie != pcie->bw_serial)
+			return -ESTALE;
+		if (op == PCIE_BW_CANCEL) {
+			qcom_pcie_drop_bw(pcie);
+			return 0;
+		}
+		if (op != PCIE_BW_RESTORE)
+			return -EINVAL;
+	}
+
+	/* A retained endpoint may already be in M2. Sample the RP only. */
+	ret = qcom_pcie_sample_link(port, ep, 3, &link);
+	if (ret == -EBUSY)
+		return -EAGAIN;
+	if (ret || link.speed > limit || link.target > limit)
+		return -ENOTRECOVERABLE;
+	if (qcom_cesta_check_retained(pcie, link.speed))
+		return -ENOTRECOVERABLE;
+	if (link.speed != link.target)
+		return limit == 2 ? -EAGAIN : -ENOTRECOVERABLE;
+	if (op == PCIE_BW_LIMIT) {
+		target = min_t(u16, link.speed, 2);
+	} else {
+		if (link.speed > 2)
+			return -ENOTRECOVERABLE;
+		if (link.width != pcie->bw_width)
+			return -EAGAIN;
+		target = pcie->bw_speed;
+	}
+	if (!(ep->supported_speeds & port->supported_speeds & BIT(target)))
+		return -EOPNOTSUPP;
+
+	if (target != link.speed) {
+		ret = qcom_pcie_bw_transact(pcie, port, ep, target, link.width,
+					    &link, change, limit);
+		if (ret)
+			return ret;
+	}
+	if (qcom_pcie_verify_link(port, ep, target, link.width, true) ||
+	    qcom_cesta_check_retained(pcie, target))
+		return -ENOTRECOVERABLE;
+	if (op == PCIE_BW_LIMIT) {
+		pcie->bw_lost = false;
+		pcie->bw_speed = link.speed;
+		pcie->bw_width = link.width;
+		pcie->bw_ep = pci_dev_get(ep);
+		set_bit(PCI_LINK_BW_RESERVED, &port->priv_flags);
+		*cookie = ++pcie->bw_serial;
+	} else {
+		qcom_pcie_drop_bw(pcie);
+	}
+	return 0;
+}
+
+/* The caller pins the direct endpoint and serializes bandwidth and ASPM. */
 static int qcom_pcie_change_link_speed(struct pci_dev *port, struct pci_dev *ep,
 				       u16 target, u8 requested_width,
 				       enum pcie_bw_op op, u64 *cookie,
@@ -3077,17 +3187,32 @@ static int qcom_pcie_change_link_speed(struct pci_dev *port, struct pci_dev *ep,
 	struct qcom_pcie *pcie = dev_get_drvdata(bridge->dev.parent);
 	int ret;
 
-	if (op != PCIE_BW_SET)
-		return -EOPNOTSUPP;
 	if (!ep || pci_upstream_bridge(ep) != port)
 		return -EINVAL;
 
 	guard(mutex)(&pcie->reset_lock);
+	if (pcie->pm_transition)
+		return -EBUSY;
+	if (op == PCIE_BW_RESTORE &&
+	    (!cookie || pcie->bw_ep != ep || pcie->bw_serial != *cookie))
+		return -ESTALE;
+	if (op == PCIE_BW_CANCEL)
+		return qcom_pcie_pm_speed(pcie, port, ep, op, cookie, NULL);
+	if (op == PCIE_BW_LIMIT && (!bridge->suspend_keeps_link || !pcie->cesta))
+		return -EOPNOTSUPP;
+	if (op != PCIE_BW_SET && (!pcie->speed_ready || pcie->reset_unpowered ||
+				  pcie->reset_failed || qcom_cesta_broken(pcie->cesta)))
+		return -ENOTRECOVERABLE;
+	if (pcie->bw_ep && op == PCIE_BW_SET)
+		return -EBUSY;
 	if (!qcom_pcie_speed_available(pcie, port) || ep->current_state != PCI_D0)
 		return -EBUSY;
 
-	ret = qcom_pcie_bw_transact(pcie, port, ep, target, requested_width, true,
-				    change, pcie->pci->max_link_speed);
+	if (op == PCIE_BW_SET)
+		ret = qcom_pcie_bw_transact(pcie, port, ep, target, requested_width,
+					    NULL, change, pcie->pci->max_link_speed);
+	else
+		ret = qcom_pcie_pm_speed(pcie, port, ep, op, cookie, change);
 	if (ret == -ENOTRECOVERABLE)
 		pcie->speed_ready = false;
 	return ret;
@@ -3125,6 +3250,8 @@ static int qcom_pcie_resume(struct device *dev)
 	if (pcie && pcie->pci->pp.bridge->change_link_speed) {
 		guard(mutex)(&pcie->reset_lock);
 		pcie->speed_suspended = false;
+		/* The old cookie stays stale; do not veto unrelated future cycles. */
+		pcie->bw_lost = false;
 	}
 
 	return 0;

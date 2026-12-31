@@ -23,6 +23,7 @@ bool qcom_cesta_irq_blocked(const struct qcom_cesta *cesta);
 bool qcom_cesta_held(const struct qcom_cesta *cesta);
 bool qcom_cesta_speed_available(const struct qcom_cesta *cesta);
 int qcom_cesta_check_speed(struct qcom_pcie *pcie);
+int qcom_cesta_check_retained(struct qcom_pcie *pcie, u16 speed);
 int qcom_cesta_set_perf(struct qcom_pcie *pcie, u32 gen);
 int qcom_cesta_suspend_noirq(struct qcom_pcie *pcie);
 int qcom_cesta_resume_noirq(struct qcom_pcie *pcie);
@@ -75,6 +76,11 @@ static inline bool qcom_cesta_speed_available(const struct qcom_cesta *cesta)
 static inline int qcom_cesta_check_speed(struct qcom_pcie *pcie)
 {
 	return 0;
+}
+
+static inline int qcom_cesta_check_retained(struct qcom_pcie *pcie, u16 speed)
+{
+	return -EOPNOTSUPP;
 }
 
 static inline int qcom_cesta_set_perf(struct qcom_pcie *pcie, u32 gen)
