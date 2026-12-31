@@ -237,8 +237,7 @@ int qcom_cesta_probe(struct platform_device *pdev, struct qcom_pcie *pcie,
 /*
  * CESTA performance level for the fastest speed the link may train to: 2 for
  * Gen1 and one more per generation. The vendor driver votes it before link
- * training; it covers a link that bandwidth control retrains up later, as
- * nothing here votes again on a speed change.
+ * training. Start with enough capacity for any permitted retrain.
  */
 static u32 qcom_cesta_perf(struct qcom_pcie *pcie)
 {
@@ -612,16 +611,21 @@ static int qcom_cesta_wait_link(struct qcom_pcie *pcie, u16 *lnksta)
 	return 0;
 }
 
-static int qcom_cesta_confirm(struct qcom_pcie *pcie)
+static int qcom_cesta_confirm_perf(struct qcom_pcie *pcie, u32 perf)
 {
 	struct qcom_cesta *cesta = pcie->cesta;
 	int ret;
 
-	ret = crm_hw_check_d0(cesta->crm, cesta->bank, cesta->perf);
+	ret = crm_hw_check_d0(cesta->crm, cesta->bank, perf);
 	if (ret)
 		return ret;
 
 	return dev_pm_genpd_check_hwmode_on(pcie->pci->dev, qcom_cesta_hwmode(cesta));
+}
+
+static int qcom_cesta_confirm(struct qcom_pcie *pcie)
+{
+	return qcom_cesta_confirm_perf(pcie, pcie->cesta->perf);
 }
 
 /* Restore only the resources that entry attempted to release. */
@@ -942,4 +946,51 @@ int qcom_cesta_check_speed(struct qcom_pcie *pcie)
 		return qcom_cesta_confirm(pcie);
 
 	return 0;
+}
+
+/*
+ * The host covers the link with OPP/ICC before raising the D0 vote and
+ * verifies the lower link speed before reducing it. Never counter-vote a
+ * request which could still complete. Only the host initiates a retrain.
+ */
+int qcom_cesta_set_perf(struct qcom_pcie *pcie, u32 gen)
+{
+	struct qcom_cesta *cesta = pcie->cesta;
+	struct crm_result result;
+	u32 perf = CRM_PERF_GEN(gen);
+	int ret;
+
+	lockdep_assert_held(&pcie->reset_lock);
+	if (!cesta || gen < 2 || gen > 3 || gen > pcie->pci->max_link_speed)
+		return -EOPNOTSUPP;
+	if (cesta->state == CESTA_BROKEN)
+		return -ENOTRECOVERABLE;
+	if (cesta->state != CESTA_ACTIVE || !qcom_cesta_speed_available(cesta))
+		return -EBUSY;
+
+	ret = qcom_cesta_confirm(pcie);
+	if (ret)
+		goto fail;
+	if (perf == cesta->perf)
+		return 0;
+
+	ret = crm_hw_vote_result(cesta->crm, perf, perf, cesta->bank, &result);
+	if (ret) {
+		dev_err(pcie->pci->dev, "D0 change failed at stage %u, bank %#x -> %#x: %d\n",
+			result.stage, result.initial_update, result.target, ret);
+		if (result.stage == CRM_PRECHECK && !qcom_cesta_confirm(pcie))
+			return ret;
+		goto fail;
+	}
+
+	cesta->bank = result.target;
+	ret = qcom_cesta_confirm_perf(pcie, perf);
+	if (ret)
+		goto fail;
+	cesta->perf = perf;
+	return 0;
+
+fail:
+	qcom_cesta_fail(pcie, ret);
+	return -ENOTRECOVERABLE;
 }
