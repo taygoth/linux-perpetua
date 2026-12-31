@@ -101,6 +101,7 @@ struct qcom_pcie {
 	bool speed_suspended;
 	bool reset_failed;
 	bool reset_unpowered;
+	bool pm_transition;
 	struct qcom_cesta *cesta;
 };
 

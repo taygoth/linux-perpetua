@@ -1939,6 +1939,8 @@ static int qcom_pcie_reset_root_port(struct pci_host_bridge *bridge,
 
 	if (pcie->reset_unpowered)
 		return -EIO;
+	if (pcie->pm_transition || pci->suspended || pcie->drv_active)
+		return -EBUSY;
 
 	ret = qcom_cesta_take_core(pcie);
 	if (ret)
@@ -2027,7 +2029,7 @@ static int qcom_pcie_link_transition_count(struct seq_file *s, void *data)
 	struct qcom_pcie *pcie = (struct qcom_pcie *)dev_get_drvdata(s->private);
 
 	guard(mutex)(&pcie->reset_lock);
-	if (pcie->reset_unpowered)
+	if (pcie->reset_unpowered || pcie->pm_transition || pcie->pci->suspended)
 		return -EIO;
 
 	seq_printf(s, "L0s transition count: %u\n",
@@ -2073,7 +2075,7 @@ static irqreturn_t qcom_pcie_global_irq_thread(int irq, void *data)
 
 	/* Reset may turn off the clocks needed even to read PARF. */
 	scoped_guard(mutex, &pcie->reset_lock) {
-		if (pcie->reset_unpowered) {
+		if (pcie->reset_unpowered || pcie->pci->suspended) {
 			/* No safe way to acknowledge a level interrupt. */
 			disable_irq_nosync(irq);
 			return IRQ_HANDLED;
@@ -2992,18 +2994,10 @@ static int qcom_pcie_resume(struct device *dev)
 	return 0;
 }
 
-static int qcom_pcie_suspend_noirq(struct device *dev)
+static int qcom_pcie_suspend_host(struct qcom_pcie *pcie)
 {
-	struct qcom_pcie *pcie;
+	struct device *dev = pcie->pci->dev;
 	int ret = 0;
-	const struct qcom_pcie_cfg *pcie_cfg = of_device_get_match_data(dev);
-
-	if (pcie_cfg && pcie_cfg->firmware_managed)
-		return 0;
-
-	pcie = dev_get_drvdata(dev);
-	if (!pcie)
-		return 0;
 
 	if (pcie->cesta) {
 		ret = qcom_cesta_suspend_noirq(pcie);
@@ -3068,18 +3062,10 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 	return ret;
 }
 
-static int qcom_pcie_resume_noirq(struct device *dev)
+static int qcom_pcie_resume_host(struct qcom_pcie *pcie)
 {
-	struct qcom_pcie *pcie;
+	struct device *dev = pcie->pci->dev;
 	int ret;
-	const struct qcom_pcie_cfg *pcie_cfg = of_device_get_match_data(dev);
-
-	if (pcie_cfg && pcie_cfg->firmware_managed)
-		return 0;
-
-	pcie = dev_get_drvdata(dev);
-	if (!pcie)
-		return 0;
 
 	if (qcom_cesta_broken(pcie->cesta))
 		return -EIO;
@@ -3110,12 +3096,9 @@ static int qcom_pcie_resume_noirq(struct device *dev)
 			goto disable_icc_cpu;
 		}
 
-		/*
-		 * Ignore -ENODEV & -EIO here since it is expected when no
-		 * endpoint is connected to the PCIe link.
-		 */
+		/* DWC keeps the host powered if only link training fails. */
 		ret = dw_pcie_resume_noirq(pcie->pci);
-		if (ret && ret != -ENODEV && ret != -EIO)
+		if (ret)
 			goto disable_icc_mem;
 	} else {
 		if (pm_suspend_target_state != PM_SUSPEND_MEM) {
@@ -3143,6 +3126,52 @@ disable_icc_mem:
 	icc_disable(pcie->icc_mem);
 disable_icc_cpu:
 	icc_disable(pcie->icc_cpu);
+
+	return ret;
+}
+
+/*
+ * The threaded global IRQ is drained before noirq and re-enabled after it.
+ * Exclude external resets over the same interval without holding reset_lock
+ * across pci_walk_bus() or sleep. A failed suspend gets no paired resume.
+ */
+static int qcom_pcie_suspend_noirq(struct device *dev)
+{
+	const struct qcom_pcie_cfg *cfg = of_device_get_match_data(dev);
+	struct qcom_pcie *pcie = dev_get_drvdata(dev);
+	int ret;
+
+	if ((cfg && cfg->firmware_managed) || !pcie)
+		return 0;
+
+	scoped_guard(mutex, &pcie->reset_lock) {
+		if (pcie->reset_unpowered)
+			return -EIO;
+		pcie->pm_transition = true;
+	}
+
+	ret = qcom_pcie_suspend_host(pcie);
+	if (ret) {
+		guard(mutex)(&pcie->reset_lock);
+
+		pcie->pm_transition = false;
+	}
+
+	return ret;
+}
+
+static int qcom_pcie_resume_noirq(struct device *dev)
+{
+	const struct qcom_pcie_cfg *cfg = of_device_get_match_data(dev);
+	struct qcom_pcie *pcie = dev_get_drvdata(dev);
+	int ret;
+
+	if ((cfg && cfg->firmware_managed) || !pcie)
+		return 0;
+
+	ret = qcom_pcie_resume_host(pcie);
+	scoped_guard(mutex, &pcie->reset_lock)
+		pcie->pm_transition = false;
 
 	return ret;
 }
