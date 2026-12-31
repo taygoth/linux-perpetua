@@ -334,6 +334,14 @@ struct mhi_bw_state {
 	bool irqs_closed;
 	bool ctrl_open;
 	bool intvec_pending;
+	/* Full power-off only. The controller owner sets off_requested from
+	 * prepare through complete. IPCR acknowledges in suspend_late.
+	 */
+	u64 ipcr_epoch;
+	bool off_requested;
+	bool ipcr_quiesced;
+	bool off_failed;
+	bool off_irqs_closed;
 };
 
 /**
@@ -701,6 +709,14 @@ void mhi_power_down(struct mhi_controller *mhi_cntrl, bool graceful);
  */
 void mhi_power_down_keep_dev(struct mhi_controller *mhi_cntrl, bool graceful);
 
+/* Sleepable, serialized against removal, recovery and all other PM paths.
+ * For host-managed rings with IPCR as the only transfer client. Quiesce
+ * BW without invalidating its session first. On error retain DMA memory,
+ * do not unprepare, restart, or power off. Check off_failed after child
+ * resume as PM core does not propagate resume errors to the parent.
+ */
+int mhi_power_down_keep_dev_checked(struct mhi_controller *c);
+
 /**
  * mhi_unprepare_after_power_down - Free any allocated memory after power down
  * @mhi_cntrl: MHI controller
@@ -854,6 +870,8 @@ int mhi_prepare_for_transfer(struct mhi_device *mhi_dev);
  * @mhi_dev: Device associated with the channels
  */
 void mhi_unprepare_from_transfer(struct mhi_device *mhi_dev);
+/* For a drained, bidirectional client. On error keep the device bound. */
+int mhi_unprepare_from_transfer_checked(struct mhi_device *mhi_dev);
 
 /**
  * mhi_queue_buf - Send or receive raw buffers from client device over MHI

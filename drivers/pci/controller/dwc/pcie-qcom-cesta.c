@@ -1237,7 +1237,7 @@ int qcom_cesta_suspend_noirq(struct qcom_pcie *pcie)
 	if (cesta->state == CESTA_BROKEN)
 		return -EIO;
 	if (pcie->off_ep)
-		return qcom_cesta_off_suspend(pcie);
+		return pcie->off_committed ? qcom_cesta_off_suspend(pcie) : -EBUSY;
 	if (cesta->state == CESTA_OFF || qcom_cesta_pending(cesta))
 		return -EBUSY;
 	if (qcom_cesta_return_pending(cesta)) {

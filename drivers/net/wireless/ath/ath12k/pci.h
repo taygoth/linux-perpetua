@@ -113,6 +113,14 @@ struct ath12k_pci_reg_base {
 	u32 ce_reg_base;
 };
 
+enum ath12k_off_state {
+	ATH12K_OFF_IDLE,
+	ATH12K_OFF_PREPARED,
+	ATH12K_OFF_DOWN,
+	ATH12K_OFF_STARTING,
+	ATH12K_OFF_FAILED,
+};
+
 struct ath12k_pci {
 	struct pci_dev *pdev;
 	struct ath12k_base *ab;
@@ -127,6 +135,13 @@ struct ath12k_pci {
 	u64 bw_cookie;
 	bool bw_has_db;
 	bool bw_capable;
+	enum ath12k_off_state off_state;
+	bool off_fenced;
+	bool off_scaling;
+	u64 off_epoch;
+	int off_generation;
+	u8 off_speed;
+	u8 off_width;
 	bool link_unconfirmed;
 	bool cancel_pending;
 	bool restore_pending;

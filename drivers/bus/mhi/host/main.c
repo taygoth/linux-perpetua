@@ -446,6 +446,10 @@ static bool mhi_irq_blocked(struct mhi_controller *c, struct mhi_event *event)
 	bool blocked;
 
 	spin_lock_irqsave(&c->bw.lock, flags);
+	if (c->bw.off_irqs_closed) {
+		spin_unlock_irqrestore(&c->bw.lock, flags);
+		return true;
+	}
 	blocked = c->bw.irqs_closed && !(c->bw.ctrl_open && event == c->mhi_event);
 	if (blocked && !event)
 		c->bw.intvec_pending = true;
@@ -1920,10 +1924,10 @@ exit_channel_update:
 	return ret;
 }
 
-static void mhi_unprepare_channel(struct mhi_controller *mhi_cntrl,
-				  struct mhi_chan *mhi_chan)
+static int mhi_unprepare_channel(struct mhi_controller *mhi_cntrl,
+				 struct mhi_chan *mhi_chan, bool checked)
 {
-	int ret;
+	int ret = -ENOTCONN;
 	struct device *dev = &mhi_chan->mhi_dev->dev;
 
 	mutex_lock(&mhi_chan->mutex);
@@ -1937,11 +1941,14 @@ static void mhi_unprepare_channel(struct mhi_controller *mhi_cntrl,
 	/* no more processing events for this channel */
 	ret = mhi_update_channel_state(mhi_cntrl, mhi_chan,
 				       MHI_CH_STATE_TYPE_RESET);
-	if (ret)
+	if (ret && !checked)
 		dev_err(dev, "%d: Failed to reset channel, still resetting\n",
 			mhi_chan->chan);
 
 exit_unprepare_channel:
+	if (ret && checked)
+		goto out;
+
 	write_lock_irq(&mhi_chan->lock);
 	mhi_chan->ch_state = MHI_CH_STATE_DISABLED;
 	write_unlock_irq(&mhi_chan->lock);
@@ -1951,8 +1958,9 @@ exit_unprepare_channel:
 		mhi_deinit_chan_ctxt(mhi_cntrl, mhi_chan);
 	}
 	dev_dbg(dev, "%d: successfully reset\n", mhi_chan->chan);
-
+out:
 	mutex_unlock(&mhi_chan->mutex);
+	return ret;
 }
 
 static int mhi_prepare_channel(struct mhi_controller *mhi_cntrl,
@@ -1986,7 +1994,8 @@ static int mhi_prepare_channel(struct mhi_controller *mhi_cntrl,
 	return 0;
 
 error_pm_state:
-	if (!mhi_chan->offload_ch)
+	/* A timed-out START may still be consumed by the new firmware. */
+	if (!READ_ONCE(mhi_cntrl->bw.ipcr_quiesced) && !mhi_chan->offload_ch)
 		mhi_deinit_chan_ctxt(mhi_cntrl, mhi_chan);
 
 error_init_chan:
@@ -2109,12 +2118,14 @@ static int __mhi_prepare_for_transfer(struct mhi_device *mhi_dev, unsigned int f
 	return 0;
 
 error_open_chan:
+	if (READ_ONCE(mhi_cntrl->bw.ipcr_quiesced))
+		return ret;
 	for (--dir; dir >= 0; dir--) {
 		mhi_chan = dir ? mhi_dev->dl_chan : mhi_dev->ul_chan;
 		if (!mhi_chan)
 			continue;
 
-		mhi_unprepare_channel(mhi_cntrl, mhi_chan);
+		mhi_unprepare_channel(mhi_cntrl, mhi_chan, false);
 	}
 
 	return ret;
@@ -2137,10 +2148,27 @@ void mhi_unprepare_from_transfer(struct mhi_device *mhi_dev)
 		if (!mhi_chan)
 			continue;
 
-		mhi_unprepare_channel(mhi_cntrl, mhi_chan);
+		mhi_unprepare_channel(mhi_cntrl, mhi_chan, false);
 	}
 }
 EXPORT_SYMBOL_GPL(mhi_unprepare_from_transfer);
+
+/* Do not release a channel's DMA mappings without RESET completion. */
+int mhi_unprepare_from_transfer_checked(struct mhi_device *mhi_dev)
+{
+	struct mhi_controller *c = mhi_dev->mhi_cntrl;
+	int ret;
+
+	if (!mhi_dev->dl_chan || !mhi_dev->ul_chan ||
+	    mhi_dev->dl_chan->offload_ch || mhi_dev->ul_chan->offload_ch)
+		return -EOPNOTSUPP;
+
+	ret = mhi_unprepare_channel(c, mhi_dev->dl_chan, true);
+	if (ret)
+		return ret;
+	return mhi_unprepare_channel(c, mhi_dev->ul_chan, true);
+}
+EXPORT_SYMBOL_GPL(mhi_unprepare_from_transfer_checked);
 
 int mhi_get_channel_doorbell_offset(struct mhi_controller *mhi_cntrl, u32 *chdb_offset)
 {

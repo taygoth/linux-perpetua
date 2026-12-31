@@ -1014,6 +1014,8 @@ int ath12k_wow_op_suspend(struct ieee80211_hw *hw,
 
 	lockdep_assert_wiphy(hw->wiphy);
 
+	if (ar->ab->hif.full_off)
+		return -EBUSY;
 	if (ar->ab->suspend_drops_link)
 		return 1;
 	if (ath12k_core_reset_pending(ar->ab))

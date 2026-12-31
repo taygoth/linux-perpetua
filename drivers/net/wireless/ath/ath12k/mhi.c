@@ -170,6 +170,13 @@ static int ath12k_mhi_op_read_reg(struct mhi_controller *mhi_cntrl,
 				  void __iomem *addr,
 				  u32 *out)
 {
+	struct ath12k_base *ab = dev_get_drvdata(mhi_cntrl->cntrl_dev);
+
+	guard(rcu)();
+	if (unlikely(READ_ONCE(ath12k_pci_priv(ab)->off_fenced))) {
+		*out = U32_MAX;
+		return -EHOSTDOWN;
+	}
 	*out = readl(addr);
 
 	return 0;
@@ -179,7 +186,11 @@ static void ath12k_mhi_op_write_reg(struct mhi_controller *mhi_cntrl,
 				    void __iomem *addr,
 				    u32 val)
 {
-	writel(val, addr);
+	struct ath12k_base *ab = dev_get_drvdata(mhi_cntrl->cntrl_dev);
+
+	guard(rcu)();
+	if (!READ_ONCE(ath12k_pci_priv(ab)->off_fenced))
+		writel(val, addr);
 }
 
 static int ath12k_mhi_op_bw_scale(struct mhi_controller *mhi_ctrl,
@@ -552,6 +563,24 @@ int ath12k_mhi_start(struct ath12k_pci *ab_pci)
 
 out:
 	return ret;
+}
+
+int ath12k_mhi_off_checked(struct ath12k_pci *p)
+{
+	int ret;
+
+	ret = ath12k_mhi_check_state_bit(p, ATH12K_MHI_POWER_OFF_KEEP_DEV);
+	if (ret)
+		return ret;
+	ret = mhi_power_down_keep_dev_checked(p->mhi_ctrl);
+	if (!ret)
+		ath12k_mhi_set_state_bit(p, ATH12K_MHI_POWER_OFF_KEEP_DEV);
+	return ret;
+}
+
+int ath12k_mhi_off_deinit(struct ath12k_pci *p)
+{
+	return ath12k_mhi_set_state(p, ATH12K_MHI_DEINIT);
 }
 
 void ath12k_mhi_stop(struct ath12k_pci *ab_pci, bool is_suspend)

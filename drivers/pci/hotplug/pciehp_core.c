@@ -26,6 +26,7 @@
 #include <linux/slab.h>
 #include <linux/types.h>
 #include <linux/pci.h>
+#include <linux/pci-qcom-hp.h>
 #include "pciehp.h"
 
 #include "../pci.h"
@@ -289,6 +290,9 @@ static int pciehp_resume_noirq(struct pcie_device *dev)
 {
 	struct controller *ctrl = get_service_data(dev);
 
+	if (qcom_pcie_hp_blocked(dev->port))
+		return 0;
+
 	/* pci_restore_state() just wrote to the Slot Control register */
 	ctrl->cmd_started = jiffies;
 	ctrl->cmd_busy = true;
@@ -319,6 +323,9 @@ static int pciehp_resume(struct pcie_device *dev)
 {
 	struct controller *ctrl = get_service_data(dev);
 
+	if (qcom_pcie_hp_blocked(dev->port))
+		return 0;
+
 	if (pme_is_native(dev))
 		pcie_enable_interrupt(ctrl);
 
@@ -336,6 +343,9 @@ static int pciehp_runtime_suspend(struct pcie_device *dev)
 static int pciehp_runtime_resume(struct pcie_device *dev)
 {
 	struct controller *ctrl = get_service_data(dev);
+
+	if (qcom_pcie_hp_blocked(dev->port))
+		return 0;
 
 	/* pci_restore_state() just wrote to the Slot Control register */
 	ctrl->cmd_started = jiffies;

@@ -6,6 +6,7 @@
 #include <linux/completion.h>
 #include <linux/mhi.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/property.h>
 #include <linux/qrtr.h>
 #include <linux/skbuff.h>
@@ -19,6 +20,11 @@ struct qrtr_mhi_dev {
 	struct completion peer_hello;
 	bool wait_for_hello;
 	bool retained;
+	struct mutex tx_lock; /* Drain submissions before closing IPCR. */
+	bool tx_stopped;
+	bool cold;
+	bool detached;
+	u64 epoch;
 	struct mhi_device *mhi_dev;
 	struct device *dev;
 };
@@ -83,8 +89,13 @@ static int qcom_mhi_qrtr_send(struct qrtr_endpoint *ep, struct sk_buff *skb)
 	if (rc)
 		goto free_skb;
 
-	rc = mhi_queue_skb(qdev->mhi_dev, DMA_TO_DEVICE, skb, skb->len,
-			   MHI_EOT);
+	mutex_lock(&qdev->tx_lock);
+	if (qdev->tx_stopped)
+		rc = -ENOTCONN;
+	else
+		rc = mhi_queue_skb(qdev->mhi_dev, DMA_TO_DEVICE, skb, skb->len,
+				   MHI_EOT);
+	mutex_unlock(&qdev->tx_lock);
 	if (rc)
 		goto free_skb;
 
@@ -132,6 +143,7 @@ static int qcom_mhi_qrtr_probe(struct mhi_device *mhi_dev,
 	if (!qdev)
 		return -ENOMEM;
 
+	mutex_init(&qdev->tx_lock);
 	qdev->mhi_dev = mhi_dev;
 	qdev->dev = &mhi_dev->dev;
 	qdev->ep.xmit = qcom_mhi_qrtr_send;
@@ -178,7 +190,8 @@ static void qcom_mhi_qrtr_remove(struct mhi_device *mhi_dev)
 {
 	struct qrtr_mhi_dev *qdev = dev_get_drvdata(&mhi_dev->dev);
 
-	qrtr_endpoint_unregister(&qdev->ep);
+	if (!qdev->detached)
+		qrtr_endpoint_unregister(&qdev->ep);
 	mhi_unprepare_from_transfer(mhi_dev);
 	dev_set_drvdata(&mhi_dev->dev, NULL);
 }
@@ -193,39 +206,59 @@ static int __maybe_unused qcom_mhi_qrtr_pm_suspend_late(struct device *dev)
 {
 	struct mhi_device *mhi_dev = container_of(dev, struct mhi_device, dev);
 	struct qrtr_mhi_dev *qdev = dev_get_drvdata(dev);
-	enum mhi_state state;
+	struct mhi_controller *c = mhi_dev->mhi_cntrl;
+	bool db;
+	int rc;
 
-	/* Pair with resume_early even if the parent restores M0 first. */
-	qdev->retained = READ_ONCE(mhi_dev->mhi_cntrl->bw.irqs_closed);
+	if (READ_ONCE(c->bw.off_failed))
+		return -ENOTRECOVERABLE;
+
+	/* Pair even if the parent restores M0 before resume_early. */
+	qdev->cold = READ_ONCE(c->bw.off_requested);
+	qdev->retained = READ_ONCE(c->bw.irqs_closed) ||
+			 READ_ONCE(c->dev_state) == MHI_STATE_M3_FAST;
 	if (qdev->retained)
-		return 0;
+		return qdev->cold ? -EBUSY : 0;
 
-	/*
-	 * After a fast suspend the device is in M2 and keeps its channels.
-	 * Resetting them would wait for M0, which the suspended host side
-	 * does not reach.
+	if (qdev->cold) {
+		rc = mhi_bw_session(c, &qdev->epoch, &db);
+		if (rc)
+			return rc;
+	} else if (mhi_get_mhi_state(c) == MHI_STATE_M3) {
+		qdev->retained = true;
+		return 0;
+	}
+
+	/* Drain xmit before resetting either channel. Keep the endpoint
+	 * registered until we know whether suspend was aborted.
 	 */
-	if (mhi_dev->mhi_cntrl->dev_state == MHI_STATE_M3_FAST)
+	mutex_lock(&qdev->tx_lock);
+	qdev->tx_stopped = true;
+	mutex_unlock(&qdev->tx_lock);
+	if (!qdev->cold) {
+		mhi_unprepare_from_transfer(mhi_dev);
 		return 0;
+	}
 
-	state = mhi_get_mhi_state(mhi_dev->mhi_cntrl);
-	/*
-	 * If the device is in suspend state, then no need for the
-	 * client driver to unprepare the channels.
-	 */
-	if (state == MHI_STATE_M3)
-		return 0;
-
-	mhi_unprepare_from_transfer(mhi_dev);
-
-	return 0;
+	rc = mhi_unprepare_from_transfer_checked(mhi_dev);
+	if (!rc && !mhi_bw_session_valid(c, qdev->epoch))
+		rc = -ESTALE;
+	if (rc) {
+		WRITE_ONCE(c->bw.off_failed, true);
+	} else {
+		WRITE_ONCE(c->bw.ipcr_epoch, qdev->epoch);
+		WRITE_ONCE(c->bw.ipcr_quiesced, true);
+	}
+	return rc;
 }
 
 static int __maybe_unused qcom_mhi_qrtr_pm_resume_early(struct device *dev)
 {
 	struct mhi_device *mhi_dev = container_of(dev, struct mhi_device, dev);
 	struct qrtr_mhi_dev *qdev = dev_get_drvdata(dev);
-	enum mhi_state state;
+	struct mhi_controller *c = mhi_dev->mhi_cntrl;
+	u64 epoch;
+	bool db;
 	int rc;
 
 	if (qdev->retained) {
@@ -233,32 +266,57 @@ static int __maybe_unused qcom_mhi_qrtr_pm_resume_early(struct device *dev)
 		return 0;
 	}
 
-	/* The channels were kept through a fast suspend */
-	if (mhi_dev->mhi_cntrl->dev_state == MHI_STATE_M3_FAST)
+	if (qdev->cold) {
+		if (READ_ONCE(c->bw.off_failed)) {
+			rc = -ENOTRECOVERABLE;
+			goto failed;
+		}
+		rc = mhi_bw_session(c, &epoch, &db);
+		if (rc)
+			goto failed;
+		/* A new peer cannot return the old node's flow credits. */
+		if (epoch != qdev->epoch) {
+			qrtr_endpoint_unregister(&qdev->ep);
+			qdev->detached = true;
+		}
+	} else if (READ_ONCE(c->dev_state) == MHI_STATE_M3_FAST ||
+		   mhi_get_mhi_state(c) == MHI_STATE_M3) {
 		return 0;
-
-	state = mhi_get_mhi_state(mhi_dev->mhi_cntrl);
-	/*
-	 * If the device is in suspend state, we won't unprepare channels
-	 * in suspend callback, therefore no need to prepare channels when
-	 * resume.
-	 */
-	if (state == MHI_STATE_M3)
-		return 0;
-
-	rc = mhi_prepare_for_transfer(mhi_dev);
-	if (rc) {
-		dev_err(dev, "failed to prepare for autoqueue transfer %d\n", rc);
-		return rc;
 	}
 
+	rc = mhi_prepare_for_transfer(mhi_dev);
+	if (rc)
+		goto failed;
+	if (qdev->detached) {
+		rc = qrtr_endpoint_register(&qdev->ep, QRTR_EP_NID_AUTO);
+		if (rc)
+			goto failed;
+		qdev->detached = false;
+	}
 	rc = qcom_mhi_qrtr_queue_dl_buffers(mhi_dev);
 	if (rc)
-		return rc;
+		goto failed;
+	if (qdev->cold && !mhi_bw_session_valid(c, epoch)) {
+		rc = -ESTALE;
+		goto failed;
+	}
 
+	mutex_lock(&qdev->tx_lock);
+	if (qdev->cold)
+		WRITE_ONCE(c->bw.ipcr_quiesced, false);
+	qdev->tx_stopped = false;
+	mutex_unlock(&qdev->tx_lock);
 	qrtr_endpoint_hello(&qdev->ep);
-
+	qdev->cold = false;
 	return 0;
+
+failed:
+	if (qdev->cold) {
+		WRITE_ONCE(c->bw.ipcr_quiesced, false);
+		WRITE_ONCE(c->bw.off_failed, true);
+	}
+	dev_err(dev, "Failed to resume IPCR: %d\n", rc);
+	return rc;
 }
 
 static const struct dev_pm_ops qcom_mhi_qrtr_pm_ops = {

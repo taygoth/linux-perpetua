@@ -8,6 +8,9 @@
 #include <linux/interrupt.h>
 #include <linux/msi.h>
 #include <linux/pci.h>
+#include <linux/pci-qcom-off.h>
+#include <linux/iopoll.h>
+#include <linux/suspend.h>
 #include <linux/time.h>
 #include <linux/vmalloc.h>
 
@@ -181,17 +184,20 @@ static void ath12k_pci_restore_window(struct ath12k_base *ab)
 	spin_unlock_bh(&ab_pci->window_lock);
 }
 
-static void ath12k_pci_soc_global_reset(struct ath12k_base *ab)
+static int ath12k_pci_soc_global_reset(struct ath12k_base *ab)
 {
 	u32 val, delay;
 
 	val = ath12k_pci_read32(ab, PCIE_SOC_GLOBAL_RESET);
+	if (ab->hif.full_off && val == U32_MAX)
+		return -EIO;
 
 	val |= PCIE_SOC_GLOBAL_RESET_V;
 
 	ath12k_pci_write32(ab, PCIE_SOC_GLOBAL_RESET, val);
 	/* Flush the posted write to the device */
-	ath12k_pci_read32(ab, PCIE_SOC_GLOBAL_RESET);
+	if (ath12k_pci_read32(ab, PCIE_SOC_GLOBAL_RESET) == U32_MAX && ab->hif.full_off)
+		return -EIO;
 
 	/* TODO: exact time to sleep is uncertain */
 	delay = 10;
@@ -202,18 +208,22 @@ static void ath12k_pci_soc_global_reset(struct ath12k_base *ab)
 
 	ath12k_pci_write32(ab, PCIE_SOC_GLOBAL_RESET, val);
 	/* Flush the posted write to the device */
-	ath12k_pci_read32(ab, PCIE_SOC_GLOBAL_RESET);
+	if (ath12k_pci_read32(ab, PCIE_SOC_GLOBAL_RESET) == U32_MAX && ab->hif.full_off)
+		return -EIO;
 
 	mdelay(delay);
 
 	val = ath12k_pci_read32(ab, PCIE_SOC_GLOBAL_RESET);
 	if (val == 0xffffffff)
 		ath12k_warn(ab, "link down error during global reset\n");
+	if (ab->hif.full_off && (val == U32_MAX || (val & PCIE_SOC_GLOBAL_RESET_V)))
+		return -EIO;
 
 	/* Restore window register as its content is cleared during
 	 * hardware global reset, such that it aligns with host cache.
 	 */
 	ath12k_pci_restore_window(ab);
+	return 0;
 }
 
 static void ath12k_pci_clear_dbg_registers(struct ath12k_base *ab)
@@ -299,7 +309,7 @@ static void ath12k_pci_force_wake(struct ath12k_base *ab)
 	mdelay(5);
 }
 
-static void ath12k_pci_sw_reset(struct ath12k_base *ab, bool power_on)
+static int ath12k_pci_sw_reset(struct ath12k_base *ab, bool power_on)
 {
 	if (power_on) {
 		ath12k_pci_enable_ltssm(ab);
@@ -309,8 +319,10 @@ static void ath12k_pci_sw_reset(struct ath12k_base *ab, bool power_on)
 
 	ath12k_mhi_clear_vector(ab);
 	ath12k_pci_clear_dbg_registers(ab);
-	ath12k_pci_soc_global_reset(ab);
+	if (ath12k_pci_soc_global_reset(ab))
+		return -EIO;
 	ath12k_mhi_set_mhictrl_reset(ab);
+	return 0;
 }
 
 static void ath12k_pci_free_ce_irq(struct ath12k_base *ab, int num_ce)
@@ -1594,6 +1606,9 @@ u32 ath12k_pci_read32(struct ath12k_base *ab, u32 offset)
 	u32 val, window_start;
 	int ret = 0;
 
+	if (unlikely(READ_ONCE(ab_pci->off_fenced)))
+		return U32_MAX;
+
 	/* for offset beyond BAR + 4K - 32, may
 	 * need to wakeup MHI to access.
 	 */
@@ -1601,7 +1616,10 @@ u32 ath12k_pci_read32(struct ath12k_base *ab, u32 offset)
 	    offset >= ACCESS_ALWAYS_OFF && ab_pci->pci_ops->wakeup)
 		ret = ab_pci->pci_ops->wakeup(ab);
 
-	if (offset < WINDOW_START) {
+	rcu_read_lock();
+	if (unlikely(READ_ONCE(ab_pci->off_fenced))) {
+		val = U32_MAX;
+	} else if (offset < WINDOW_START) {
 		val = ioread32(ab->mem + offset);
 	} else {
 		if (ab->static_window_map)
@@ -1628,6 +1646,8 @@ u32 ath12k_pci_read32(struct ath12k_base *ab, u32 offset)
 		}
 	}
 
+	rcu_read_unlock();
+
 	if (test_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags) &&
 	    offset >= ACCESS_ALWAYS_OFF && ab_pci->pci_ops->release &&
 	    !ret)
@@ -1642,6 +1662,9 @@ void ath12k_pci_write32(struct ath12k_base *ab, u32 offset, u32 value)
 	u32 window_start;
 	int ret = 0;
 
+	if (unlikely(READ_ONCE(ab_pci->off_fenced)))
+		return;
+
 	/* for offset beyond BAR + 4K - 32, may
 	 * need to wakeup MHI to access.
 	 */
@@ -1649,6 +1672,9 @@ void ath12k_pci_write32(struct ath12k_base *ab, u32 offset, u32 value)
 	    offset >= ACCESS_ALWAYS_OFF && ab_pci->pci_ops->wakeup)
 		ret = ab_pci->pci_ops->wakeup(ab);
 
+	rcu_read_lock();
+	if (unlikely(READ_ONCE(ab_pci->off_fenced)))
+		goto unlock_io;
 	if (offset < WINDOW_START) {
 		iowrite32(value, ab->mem + offset);
 	} else {
@@ -1675,6 +1701,9 @@ void ath12k_pci_write32(struct ath12k_base *ab, u32 offset, u32 value)
 				  (offset & WINDOW_RANGE_MASK));
 		}
 	}
+
+unlock_io:
+	rcu_read_unlock();
 
 	if (test_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags) &&
 	    offset >= ACCESS_ALWAYS_OFF && ab_pci->pci_ops->release &&
@@ -1875,7 +1904,9 @@ int ath12k_pci_power_up(struct ath12k_base *ab)
 
 	ab_pci->register_window = 0;
 	clear_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags);
-	ath12k_pci_sw_reset(ab_pci->ab, true);
+	ret = ath12k_pci_sw_reset(ab_pci->ab, true);
+	if (ret)
+		return ret;
 
 	/* Disable ASPM during firmware download due to problems switching
 	 * to AMSS state.
@@ -1975,6 +2006,243 @@ ath12k_get_device_family(const struct pci_device_id *pci_dev)
 	return ATH12K_DEVICE_FAMILY_MAX;
 }
 
+/* One attempt only. Never turn a WoW refusal into a cold shutdown. */
+static unsigned int full_off_once;
+module_param(full_off_once, uint, 0600);
+MODULE_PARM_DESC(full_off_once, "Arm one checked WCN7860 s2idle power cycle");
+
+static int ath12k_pci_off_fail(struct ath12k_pci *p, int ret)
+{
+	WRITE_ONCE(p->mhi_ctrl->bw.off_failed, true);
+	WRITE_ONCE(p->link_unconfirmed, true);
+	WRITE_ONCE(p->off_fenced, true);
+	p->off_state = ATH12K_OFF_FAILED;
+	ath12k_err(p->ab, "Full OFF stopped, transport fenced: %d\n", ret);
+	return ret ?: -EIO;
+}
+
+static int ath12k_pci_off_speed(struct ath12k_pci *p, bool undo)
+{
+	struct pci_dev *port = pci_upstream_bridge(p->pdev);
+	struct mhi_device *mdev = p->mhi_ctrl->mhi_dev;
+	u16 status;
+	int ret;
+
+	if (!port || !ath12k_pci_pm_live(p))
+		return -ENOTRECOVERABLE;
+	ret = mhi_device_get_sync(mdev);
+	if (ret)
+		return ret;
+	if (!undo) {
+		ret = -ENOTRECOVERABLE;
+		if (pcie_capability_read_word(port, PCI_EXP_LNKSTA, &status) ||
+		    status == U16_MAX || !(status & PCI_EXP_LNKSTA_DLLLA) ||
+		    (status & PCI_EXP_LNKSTA_LT))
+			goto out;
+		p->off_speed = FIELD_GET(PCI_EXP_LNKSTA_CLS, status);
+		p->off_width = FIELD_GET(PCI_EXP_LNKSTA_NLW, status);
+		if (!p->off_speed || p->off_speed > 3 || !p->off_width || p->off_width > 2)
+			goto out;
+	}
+	if (!undo || p->off_speed != 2)
+		ret = pcie_bw_scale(p->pdev, undo ? p->off_speed : 2, p->off_width);
+out:
+	mhi_device_put(mdev);
+	return ret;
+}
+
+static int ath12k_pci_off_abort(struct ath12k_pci *p)
+{
+	int ret;
+
+	lockdep_assert_held(&p->bw_lock);
+	if (p->off_epoch != p->bw_epoch || !ath12k_pci_pm_live(p))
+		return ath12k_pci_off_fail(p, -ESTALE);
+	ret = ath12k_pci_off_speed(p, true);
+	if (!ret)
+		ret = mhi_bw_open_session(p->mhi_ctrl, p->bw_epoch, p->bw_enabled);
+	if (ret || !ath12k_pci_pm_live(p))
+		return ath12k_pci_off_fail(p, ret ?: -ESTALE);
+	p->bw_paused = false;
+	p->off_state = ATH12K_OFF_IDLE;
+	ath12k_core_unpark_recovery(p->ab);
+	return 0;
+}
+
+static int ath12k_pci_off_begin(struct ath12k_pci *p)
+{
+	struct ath12k_base *ab = p->ab;
+	int ret;
+
+	guard(mutex)(&p->bw_lock);
+	if (!ath12k_pci_pm_live(p) || p->bw_owner || p->bw_cookie || p->bw_paused ||
+	    p->off_state != ATH12K_OFF_IDLE || device_may_wakeup(ab->dev) ||
+	    READ_ONCE(ab->wow.wake_armed) || !p->pdev->d3cold_allowed || p->pdev->no_d3cold ||
+	    !test_bit(ATH12K_PCI_FLAG_INIT_DONE, &p->flags) ||
+	    !test_bit(ATH12K_FLAG_QMI_FW_READY_COMPLETE, &ab->dev_flags) ||
+	    !ath12k_core_park_recovery(ab))
+		return -EBUSY;
+	p->off_generation = atomic_read(&ab->fw_generation);
+	p->off_epoch = p->bw_epoch;
+	p->off_scaling = p->bw_enabled;
+	ret = mhi_bw_pause_session(p->mhi_ctrl, p->bw_epoch, p->bw_has_db);
+	if (ret) {
+		if (ret != -EBUSY)
+			ath12k_core_queue_reset(ab);
+		ath12k_core_unpark_recovery(ab);
+		return ret;
+	}
+	p->bw_paused = true;
+	ret = ath12k_pci_off_speed(p, false);
+	if (ret == -ENOTRECOVERABLE || !ath12k_pci_pm_live(p))
+		return ath12k_pci_off_fail(p, ret ?: -ESTALE);
+	if (ret) {
+		if (mhi_bw_open_session(p->mhi_ctrl, p->bw_epoch, p->bw_enabled))
+			return ath12k_pci_off_fail(p, ret);
+		p->bw_paused = false;
+		ath12k_core_unpark_recovery(ab);
+		return ret;
+	}
+	ret = qcom_pcie_off_prepare(p->pdev);
+	if (ret)
+		return ath12k_pci_off_abort(p) ?: ret;
+	p->off_state = ATH12K_OFF_PREPARED;
+	return 0;
+}
+
+static int ath12k_pci_wait_reset(struct ath12k_base *ab)
+{
+	struct ath12k_pci *p = ath12k_pci_priv(ab);
+	u32 ctrl;
+	int ret;
+
+	ret = read_poll_timeout(ath12k_pci_read32, ctrl,
+				ctrl == U32_MAX || !(ctrl & MHICTRL_RESET_MASK),
+				25000, p->mhi_ctrl->timeout_ms * 1000, false, ab, MHICTRL);
+	return ctrl == U32_MAX ? -EIO : ret;
+}
+
+static int ath12k_pci_off_stop(struct ath12k_pci *p)
+{
+	struct ath12k_base *ab = p->ab;
+	u16 flags;
+	int ret;
+
+	ath12k_pci_aspm_restore(p);
+	ath12k_pci_force_wake(ab);
+	ath12k_pci_msi_disable(p);
+	if (pci_read_config_word(p->pdev, p->pdev->msi_cap + PCI_MSI_FLAGS, &flags) ||
+	    (flags & PCI_MSI_FLAGS_ENABLE))
+		return -EIO;
+	ret = ath12k_mhi_off_checked(p);
+	if (ret)
+		return ret;
+	ath12k_pci_bw_control(ab, ATH12K_BW_STOP);
+	clear_bit(ATH12K_PCI_FLAG_INIT_DONE, &p->flags);
+	ret = ath12k_pci_sw_reset(ab, false);
+	if (ret)
+		return ret;
+	ret = ath12k_pci_wait_reset(ab);
+	if (ret || test_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags))
+		return ret ?: -EIO;
+
+	/* Keep the contexts until both resets and bus-master disable completed. */
+	pci_clear_master(p->pdev);
+	if (pci_read_config_word(p->pdev, PCI_COMMAND, &flags) ||
+	    flags == U16_MAX || (flags & PCI_COMMAND_MASTER))
+		return -EIO;
+	return ath12k_mhi_off_deinit(p);
+}
+
+static int ath12k_pci_off_late(struct ath12k_pci *p)
+{
+	struct ath12k_base *ab = p->ab;
+	int ret;
+
+	scoped_guard(mutex, &p->bw_lock) {
+		if (p->off_state != ATH12K_OFF_PREPARED || !p->bw_paused ||
+		    READ_ONCE(p->mhi_ctrl->bw.off_failed) ||
+		    !READ_ONCE(p->mhi_ctrl->bw.ipcr_quiesced) ||
+		    READ_ONCE(p->mhi_ctrl->bw.ipcr_epoch) != p->off_epoch ||
+		    p->off_epoch != p->bw_epoch || !ath12k_pci_pm_live(p) ||
+		    !test_bit(ATH12K_MHI_POWER_ON, &p->mhi_state) ||
+		    test_bit(ATH12K_MHI_SUSPEND, &p->mhi_state) ||
+		    p->pdev->state_saved || p->pdev->current_state != PCI_D0 ||
+		    pci_channel_offline(p->pdev) || device_may_wakeup(ab->dev))
+			return -EBUSY;
+	}
+	ath12k_acpi_stop(ab);
+	ath12k_hif_irq_disable(ab);
+	ath12k_hif_ce_irq_disable(ab);
+	ath12k_pci_pause_refill(ab);
+	ret = ath12k_pci_off_stop(p);
+	if (ret)
+		return ath12k_pci_off_fail(p, ret);
+	WRITE_ONCE(p->off_fenced, true);
+	synchronize_rcu();
+	ret = qcom_pcie_off_ready(p->pdev);
+	if (ret)
+		return ath12k_pci_off_fail(p, ret);
+	p->off_state = ATH12K_OFF_DOWN;
+	return 0;
+}
+
+static int ath12k_pci_off_early(struct ath12k_pci *p)
+{
+	struct ath12k_base *ab = p->ab;
+	u16 cmd;
+	int ret;
+
+	if (p->off_state != ATH12K_OFF_DOWN || !qcom_pcie_off_access_ok(p->pdev))
+		return ath12k_pci_off_fail(p, -ENOLINK);
+	if (pci_channel_offline(p->pdev) || p->pdev->current_state != PCI_D0 ||
+	    !pci_device_is_present(p->pdev))
+		return ath12k_pci_off_fail(p, -ENODEV);
+	pci_set_master(p->pdev);
+	if (pci_read_config_word(p->pdev, PCI_COMMAND, &cmd) || cmd == U16_MAX ||
+	    !(cmd & PCI_COMMAND_MASTER) || !(cmd & PCI_COMMAND_MEMORY))
+		return ath12k_pci_off_fail(p, -EIO);
+	WRITE_ONCE(p->off_fenced, false);
+	p->off_state = ATH12K_OFF_STARTING;
+	ret = ath12k_core_resume_early(ab);
+	if (ret || !READ_ONCE(ab->resuming))
+		return ath12k_pci_off_fail(p, ret ?: -EIO);
+	return 0;
+}
+
+static int ath12k_pci_off_finish(struct ath12k_pci *p)
+{
+	struct ath12k_base *ab = p->ab;
+	int ret;
+
+	if (READ_ONCE(p->mhi_ctrl->bw.off_failed) ||
+	    READ_ONCE(p->mhi_ctrl->bw.ipcr_quiesced))
+		return ath12k_pci_off_fail(p, -ENOTRECOVERABLE);
+	if (p->off_state == ATH12K_OFF_PREPARED) {
+		guard(mutex)(&p->bw_lock);
+		if (!qcom_pcie_off_access_ok(p->pdev))
+			return ath12k_pci_off_fail(p, -ENOLINK);
+		return ath12k_pci_off_abort(p);
+	}
+	if (p->off_state != ATH12K_OFF_STARTING || !qcom_pcie_off_access_ok(p->pdev))
+		return ath12k_pci_off_fail(p, -ENOLINK);
+	ath12k_core_unpark_recovery(ab);
+	ret = ath12k_core_resume(ab);
+	guard(mutex)(&p->bw_lock);
+	if (ret || !ath12k_pci_pm_live(p) || p->bw_epoch == p->off_epoch ||
+	    p->off_generation == atomic_read(&ab->fw_generation) ||
+	    (p->off_scaling && !p->bw_enabled)) {
+		/* PCI is accessible; let the normal recovery owner take over. */
+		p->off_state = ATH12K_OFF_IDLE;
+		if (!test_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags))
+			ath12k_core_queue_reset(ab);
+		return ret ?: -ESTALE;
+	}
+	p->off_state = ATH12K_OFF_IDLE;
+	ath12k_info(ab, "Full OFF complete, BW epoch %llu -> %llu\n", p->off_epoch, p->bw_epoch);
+	return 0;
+}
+
 /* A root port reset may have changed the host's suspend policy. */
 static int ath12k_pci_pm_prepare(struct device *dev)
 {
@@ -1983,13 +2251,21 @@ static int ath12k_pci_pm_prepare(struct device *dev)
 	struct ath12k_pci *p = ath12k_pci_priv(ab);
 
 	guard(mutex)(&p->bw_lock);
-	if (p->link_unconfirmed || p->bw_owner || p->bw_cookie)
+	if (p->link_unconfirmed || p->bw_owner || p->bw_cookie ||
+	    p->off_state != ATH12K_OFF_IDLE)
 		return -EBUSY;
 	ab->suspend_keeps_link = host->suspend_keeps_link;
 	ab->suspend_keeps_link_always = host->suspend_keeps_link_always;
 	ab->hif.bw_retained = p->bw_capable && ab->suspend_keeps_link_always;
 	ab->suspend_drops_link = !host->suspend_keeps_link &&
 				 dev_of_node(host->dev.parent);
+	if (p->bw_capable && xchg(&full_off_once, 0) == 1) {
+		if (!ab->hif.bw_retained || device_may_wakeup(dev) ||
+		    pm_suspend_target_state != PM_SUSPEND_TO_IDLE || !p->mhi_ctrl)
+			return -EBUSY;
+		ab->hif.full_off = true;
+		WRITE_ONCE(p->mhi_ctrl->bw.off_requested, true);
+	}
 
 	return 0;
 }
@@ -2251,6 +2527,8 @@ static __maybe_unused int ath12k_pci_pm_suspend(struct device *dev)
 	int ret;
 
 	ret = ath12k_core_suspend(ab);
+	if (!ret && ab->hif.full_off)
+		return ath12k_pci_off_begin(ath12k_pci_priv(ab));
 	if (ret)
 		ath12k_warn(ab, "failed to suspend core: %d\n", ret);
 
@@ -2262,6 +2540,8 @@ static __maybe_unused int ath12k_pci_pm_resume(struct device *dev)
 	struct ath12k_base *ab = dev_get_drvdata(dev);
 	int ret;
 
+	if (ab->hif.full_off)
+		return ath12k_pci_off_finish(ath12k_pci_priv(ab));
 	ret = ath12k_core_resume(ab);
 	if (ret)
 		ath12k_warn(ab, "failed to resume core: %d\n", ret);
@@ -2274,6 +2554,8 @@ static __maybe_unused int ath12k_pci_pm_suspend_late(struct device *dev)
 	struct ath12k_base *ab = dev_get_drvdata(dev);
 	int ret;
 
+	if (ab->hif.full_off)
+		return ath12k_pci_off_late(ath12k_pci_priv(ab));
 	ret = ath12k_core_suspend_late(ab);
 	if (ret)
 		ath12k_warn(ab, "failed to late suspend core: %d\n", ret);
@@ -2305,6 +2587,8 @@ static __maybe_unused int ath12k_pci_pm_resume_early(struct device *dev)
 	struct ath12k_base *ab = dev_get_drvdata(dev);
 	int ret;
 
+	if (ab->hif.full_off)
+		return ath12k_pci_off_early(ath12k_pci_priv(ab));
 	ret = ath12k_core_resume_early(ab);
 	if (ret)
 		ath12k_warn(ab, "failed to early resume core: %d\n", ret);
@@ -2319,6 +2603,14 @@ static void ath12k_pci_pm_complete(struct device *dev)
 	struct ath12k_pci *p = ath12k_pci_priv(ab);
 
 	guard(mutex)(&p->bw_lock);
+	if (ab->hif.full_off) {
+		if (READ_ONCE(p->mhi_ctrl->bw.off_failed) &&
+		    p->off_state != ATH12K_OFF_FAILED)
+			ath12k_pci_off_fail(p, -ENOTRECOVERABLE);
+		WRITE_ONCE(p->mhi_ctrl->bw.off_requested, false);
+		ab->hif.full_off = false;
+		return;
+	}
 	if (p->restore_pending || p->bw_removed)
 		return;
 	if (p->bw_owner && p->bw_cookie && !p->cancel_pending) {

@@ -170,7 +170,8 @@ static int ath12k_core_continue_suspend_resume(struct ath12k_base *ab)
  */
 static bool ath12k_core_keep_fw(struct ath12k_base *ab)
 {
-	return ab->hif.bus == ATH12K_BUS_PCI && ab->suspend_keeps_link_always;
+	return ab->hif.bus == ATH12K_BUS_PCI && ab->suspend_keeps_link_always &&
+	       !ab->hif.full_off;
 }
 
 /* single_pdev_only chips only, see ath12k_core_continue_suspend_resume() */
@@ -288,7 +289,7 @@ int ath12k_core_suspend(struct ath12k_base *ab)
 
 	ret = ath12k_core_continue_suspend_resume(ab);
 	if (ret <= 0)
-		return ret;
+		return ab->hif.full_off ? -EBUSY : ret;
 
 	if (ath12k_core_keep_fw(ab))
 		return ath12k_core_suspend_wow(ab);
@@ -333,7 +334,7 @@ int ath12k_core_suspend_late(struct ath12k_base *ab)
 
 	ret = ath12k_core_continue_suspend_resume(ab);
 	if (ret <= 0)
-		return ret;
+		return ab->hif.full_off ? -EBUSY : ret;
 
 	if (ath12k_core_keep_fw(ab))
 		return 0;
@@ -378,7 +379,7 @@ int ath12k_core_resume_early(struct ath12k_base *ab)
 
 	ret = ath12k_core_continue_suspend_resume(ab);
 	if (ret <= 0)
-		return ret;
+		return ab->hif.full_off ? -EBUSY : ret;
 
 	if (ath12k_core_keep_fw(ab))
 		return 0;
@@ -462,7 +463,7 @@ int ath12k_core_resume(struct ath12k_base *ab)
 
 	ret = ath12k_core_continue_suspend_resume(ab);
 	if (ret <= 0)
-		return ret;
+		return ab->hif.full_off ? -EBUSY : ret;
 
 	if (ath12k_core_keep_fw(ab))
 		return ath12k_core_resume_wow(ab);

@@ -994,6 +994,7 @@ struct ath12k_base {
 		enum ath12k_bus bus;
 		const struct ath12k_hif_ops *ops;
 		bool bw_retained;
+		bool full_off;
 	} hif;
 
 	struct {

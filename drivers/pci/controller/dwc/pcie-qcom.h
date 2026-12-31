@@ -13,6 +13,7 @@ struct dw_pcie_rp;
 
 int dw_pcie_setup_rc_gen2(struct dw_pcie_rp *pp);
 
+int qcom_pcie_off_prepare(struct pci_dev *ep);
 int qcom_pcie_off_ready(struct pci_dev *ep);
 bool qcom_pcie_off_access_ok(struct pci_dev *ep);
 
@@ -107,6 +108,9 @@ struct qcom_pcie {
 	struct mutex reset_lock;
 	/* One retained link, serialized by reset_lock. */
 	struct pci_dev *off_ep;
+	bool off_committed;
+	bool off_hp_fenced;
+	u8 off_hp_devfn;
 	struct pci_dev *bw_ep;
 	u64 bw_serial;
 	u16 bw_speed;

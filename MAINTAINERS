@@ -21920,6 +21920,8 @@ F:	drivers/pci/controller/dwc/pcie-qcom-common.c
 F:	drivers/pci/controller/dwc/pcie-qcom-crm.*
 F:	drivers/pci/controller/dwc/pcie-qcom.c
 F:	drivers/pci/controller/dwc/pcie-qcom.h
+F:	include/linux/pci-qcom-hp.h
+F:	include/linux/pci-qcom-off.h
 
 PCIE DRIVER FOR RENESAS RZ/G3S SERIES
 M:	Claudiu Beznea <claudiu.beznea.uj@bp.renesas.com>

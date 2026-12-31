@@ -499,9 +499,60 @@ error_mission_mode:
 	return ret;
 }
 
+/* The controller's read callback can return an all-ones PCI sample with
+ * success. In particular that sample must not satisfy the READY poll.
+ */
+static int mhi_off_reset(struct mhi_controller *c)
+{
+	u32 ctrl, status, retries, ee;
+	int ret;
+
+	ee = mhi_get_exec_env(c);
+	if (!MHI_IN_MISSION_MODE(ee))
+		return -EIO;
+
+	ret = mhi_read_reg(c, c->regs, MHICTRL, &ctrl);
+	if (ret || (ctrl & MHICTRL_RESET_MASK))
+		return ret ?: -EIO;
+	ctrl |= MHICTRL_RESET_MASK;
+	mhi_write_reg(c, c->regs, MHICTRL, ctrl);
+
+	/* Match the normal shutdown poll interval and timeout. */
+	retries = c->timeout_ms / 25;
+	while (retries--) {
+		ret = mhi_read_reg(c, c->regs, MHICTRL, &ctrl);
+		if (ret || ctrl == U32_MAX)
+			return ret ?: -EIO;
+		if (!(ctrl & MHICTRL_RESET_MASK))
+			break;
+		fsleep(25000);
+	}
+	if (ctrl & MHICTRL_RESET_MASK)
+		return -ETIMEDOUT;
+
+	mhi_write_reg(c, c->bhi, BHI_INTVEC, 0);
+	ee = mhi_get_exec_env(c);
+	if (MHI_IN_PBL(ee))
+		return 0;
+	if (ee > MHI_EE_MAX_SUPPORTED || ee == MHI_EE_RDDM)
+		return -EIO;
+
+	retries = c->timeout_ms / 25;
+	while (retries--) {
+		ret = mhi_read_reg(c, c->regs, MHISTATUS, &status);
+		if (ret || (status & MHISTATUS_SYSERR_MASK))
+			return ret ?: -EIO;
+		if ((status & MHISTATUS_READY_MASK) &&
+		    FIELD_GET(MHISTATUS_MHISTATE_MASK, status) == MHI_STATE_READY)
+			return 0;
+		fsleep(25000);
+	}
+	return -ETIMEDOUT;
+}
+
 /* Handle shutdown transitions */
-static void mhi_pm_disable_transition(struct mhi_controller *mhi_cntrl,
-				      bool destroy_device)
+static int mhi_pm_disable_transition(struct mhi_controller *mhi_cntrl,
+				     bool destroy_device, bool checked)
 {
 	enum mhi_pm_state cur_state;
 	struct mhi_event *mhi_event;
@@ -517,6 +568,16 @@ static void mhi_pm_disable_transition(struct mhi_controller *mhi_cntrl,
 	mhi_bw_stop(mhi_cntrl);
 
 	mutex_lock(&mhi_cntrl->pm_mutex);
+
+	if (checked) {
+		ret = mhi_cntrl->pm_state == MHI_PM_SHUTDOWN_PROCESS ?
+			mhi_off_reset(mhi_cntrl) : -EIO;
+		if (ret) {
+			mutex_unlock(&mhi_cntrl->pm_mutex);
+			return ret;
+		}
+		goto skip_mhi_reset;
+	}
 
 	/* Trigger MHI RESET so that the device will not access host memory */
 	if (!MHI_PM_IN_FATAL_STATE(mhi_cntrl->pm_state)) {
@@ -614,6 +675,11 @@ skip_mhi_reset:
 	/* Move to disable state */
 	write_lock_irq(&mhi_cntrl->pm_lock);
 	cur_state = mhi_tryset_pm_state(mhi_cntrl, MHI_PM_DISABLE);
+	if (checked && cur_state == MHI_PM_DISABLE) {
+		spin_lock(&mhi_cntrl->wlock);
+		mhi_cntrl->wake_set = false;
+		spin_unlock(&mhi_cntrl->wlock);
+	}
 	write_unlock_irq(&mhi_cntrl->pm_lock);
 	if (unlikely(cur_state != MHI_PM_DISABLE))
 		dev_err(dev, "Error moving from PM state: %s to: %s\n",
@@ -625,6 +691,7 @@ skip_mhi_reset:
 		mhi_state_str(mhi_cntrl->dev_state));
 
 	mutex_unlock(&mhi_cntrl->pm_mutex);
+	return cur_state == MHI_PM_DISABLE ? 0 : -EIO;
 }
 
 /* Handle system error transitions */
@@ -882,10 +949,10 @@ void mhi_pm_st_worker(struct work_struct *work)
 			mhi_pm_sys_error_transition(mhi_cntrl);
 			break;
 		case DEV_ST_TRANSITION_DISABLE:
-			mhi_pm_disable_transition(mhi_cntrl, false);
+			mhi_pm_disable_transition(mhi_cntrl, false, false);
 			break;
 		case DEV_ST_TRANSITION_DISABLE_DESTROY_DEVICE:
-			mhi_pm_disable_transition(mhi_cntrl, true);
+			mhi_pm_disable_transition(mhi_cntrl, true, false);
 			break;
 		default:
 			break;
@@ -1651,6 +1718,7 @@ int mhi_async_power_up(struct mhi_controller *mhi_cntrl)
 
 	/* A new boot owns the IRQs, not a failed retained session. */
 	spin_lock_irq(&mhi_cntrl->bw.lock);
+	mhi_cntrl->bw.off_irqs_closed = false;
 	mhi_cntrl->bw.irqs_closed = false;
 	mhi_cntrl->bw.ctrl_open = false;
 	mhi_cntrl->bw.intvec_pending = false;
@@ -1753,13 +1821,81 @@ void mhi_power_down_keep_dev(struct mhi_controller *mhi_cntrl,
 }
 EXPORT_SYMBOL_GPL(mhi_power_down_keep_dev);
 
+/* The owner excludes restart and removal. With host IRQ producers drained
+ * and no detached state work, run shutdown synchronously: no fallible
+ * allocation or stack completion shared with the transition worker.
+ */
+int mhi_power_down_keep_dev_checked(struct mhi_controller *c)
+{
+	int ret = -EBUSY;
+
+	if (!READ_ONCE(c->bw.off_requested) || !READ_ONCE(c->bw.ipcr_quiesced) ||
+	    READ_ONCE(c->bw.off_failed))
+		return -ENOTRECOVERABLE;
+
+	mhi_bw_quiesce(c);
+	spin_lock_irq(&c->bw.lock);
+	if (!c->bw.ready || c->bw.epoch != READ_ONCE(c->bw.ipcr_epoch) ||
+	    c->bw.tx_closed || c->bw.irqs_closed || c->bw.ctrl_open ||
+	    c->bw.tx_users) {
+		spin_unlock_irq(&c->bw.lock);
+		goto failed;
+	}
+	c->bw.tx_closed = true;
+	c->bw.off_irqs_closed = true;
+	spin_unlock_irq(&c->bw.lock);
+	mhi_fast_drain_irqs(c);
+
+	spin_lock_irq(&c->transition_lock);
+	if (c->st_running || !list_empty(&c->transition_list)) {
+		spin_unlock_irq(&c->transition_lock);
+		goto failed;
+	}
+	spin_unlock_irq(&c->transition_lock);
+
+	mutex_lock(&c->pm_mutex);
+	write_lock_irq(&c->pm_lock);
+	if (!READ_ONCE(c->bw.ready) || !MHI_IN_MISSION_MODE(c->ee) ||
+	    !c->mhi_ctxt || !c->bhi || atomic_read(&c->dev_wake) ||
+	    atomic_read(&c->pending_pkts) ||
+	    !((c->pm_state == MHI_PM_M0 && c->dev_state == MHI_STATE_M0) ||
+	      (c->pm_state == MHI_PM_M2 && c->dev_state == MHI_STATE_M2)) ||
+	    mhi_tryset_pm_state(c, MHI_PM_SHUTDOWN_PROCESS) != MHI_PM_SHUTDOWN_PROCESS) {
+		write_unlock_irq(&c->pm_lock);
+		mutex_unlock(&c->pm_mutex);
+		goto failed;
+	}
+	c->ee = MHI_EE_DISABLE_TRANSITION;
+	c->dev_state = MHI_STATE_RESET;
+	write_unlock_irq(&c->pm_lock);
+	mutex_unlock(&c->pm_mutex);
+	wake_up_all(&c->state_event);
+	mhi_uevent_notify(c, c->ee);
+
+	ret = mhi_pm_disable_transition(c, false, true);
+	if (ret)
+		goto failed;
+	disable_irq(c->irq[0]);
+	return 0;
+
+failed:
+	WRITE_ONCE(c->bw.off_failed, true);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mhi_power_down_keep_dev_checked);
+
 int mhi_sync_power_up(struct mhi_controller *mhi_cntrl)
 {
+	bool keep = READ_ONCE(mhi_cntrl->bw.off_requested) &&
+		    READ_ONCE(mhi_cntrl->bw.ipcr_quiesced);
 	int ret = mhi_async_power_up(mhi_cntrl);
 	u32 timeout_ms;
 
-	if (ret)
+	if (ret) {
+		if (keep)
+			WRITE_ONCE(mhi_cntrl->bw.off_failed, true);
 		return ret;
+	}
 
 	/* Some devices need more time to set ready during power up */
 	timeout_ms = mhi_cntrl->ready_timeout_ms ?
@@ -1770,7 +1906,10 @@ int mhi_sync_power_up(struct mhi_controller *mhi_cntrl)
 			   msecs_to_jiffies(timeout_ms));
 
 	ret = (MHI_IN_MISSION_MODE(mhi_cntrl->ee)) ? 0 : -ETIMEDOUT;
-	if (ret)
+	/* Do not remove the suspended child or unmap a live DMA target. */
+	if (ret && keep)
+		WRITE_ONCE(mhi_cntrl->bw.off_failed, true);
+	else if (ret)
 		mhi_power_down(mhi_cntrl, false);
 
 	return ret;

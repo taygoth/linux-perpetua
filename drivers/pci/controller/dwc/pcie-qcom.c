@@ -26,6 +26,7 @@
 #include <linux/pci.h>
 #include <linux/pci-ecam.h>
 #include <linux/pci-pwrctrl.h>
+#include <linux/pci-qcom-hp.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_opp.h>
 #include <linux/pm_runtime.h>
@@ -3232,6 +3233,30 @@ static int qcom_pcie_change_link_speed(struct pci_dev *port, struct pci_dev *ep,
 }
 
 #if IS_ENABLED(CONFIG_PCIE_QCOM_CESTA)
+/* LAB: config isolation during Full OFF is not a card replacement. */
+bool qcom_pcie_hp_blocked(struct pci_dev *port)
+{
+	struct pci_host_bridge *bridge;
+	struct qcom_pcie *pcie;
+
+	if (!pci_is_root_bus(port->bus) || pci_domain_nr(port->bus))
+		return false;
+	bridge = pci_find_host_bridge(port->bus);
+	if (!bridge || bridge->change_link_speed != qcom_pcie_change_link_speed)
+		return false;
+	pcie = dev_get_drvdata(bridge->dev.parent);
+	if (!pcie || !pcie->cesta)
+		return false;
+
+	guard(mutex)(&pcie->reset_lock);
+	if (pcie->off_hp_fenced)
+		return pcie->off_hp_devfn == port->devfn;
+
+	return pcie->off_ep && pci_upstream_bridge(pcie->off_ep) == port &&
+	       qcom_cesta_irq_blocked(pcie->cesta);
+}
+EXPORT_SYMBOL_GPL(qcom_pcie_hp_blocked);
+
 /* After PME, accept L2 or the validated all-L0/L0s timeout only. */
 static u32 qcom_off_sample(struct dw_pcie *pci, bool *active)
 {
@@ -3412,8 +3437,8 @@ static struct qcom_pcie *qcom_pcie_off_host(struct pci_dev *ep)
 	return pcie;
 }
 
-/* Call last in endpoint suspend, after fencing all transport access. */
-int qcom_pcie_off_ready(struct pci_dev *ep)
+/* Reserve before the parent starts suspend. No permission to send PME yet. */
+int qcom_pcie_off_prepare(struct pci_dev *ep)
 {
 	struct qcom_pcie *pcie = qcom_pcie_off_host(ep);
 
@@ -3428,8 +3453,32 @@ int qcom_pcie_off_ready(struct pci_dev *ep)
 	    pcie->reset_failed || pcie->reset_unpowered || pcie->pci->suspended ||
 	    !qcom_cesta_keeps_link(pcie->cesta) || !qcom_cesta_speed_available(pcie->cesta))
 		return -EBUSY;
+
+#if IS_ENABLED(CONFIG_PCIE_QCOM_CESTA)
+	if (!qcom_pcie_off_supported(pcie))
+		return -EOPNOTSUPP;
+#else
+	return -EOPNOTSUPP;
+#endif
 	pcie->off_ep = pci_dev_get(ep);
-	pcie->speed_suspended = true;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_pcie_off_prepare);
+
+/* The child has completed its late stop. Host noirq may now run. */
+int qcom_pcie_off_ready(struct pci_dev *ep)
+{
+	struct qcom_pcie *pcie = qcom_pcie_off_host(ep);
+
+	if (!pcie || device_may_wakeup(&ep->dev))
+		return -EINVAL;
+	guard(mutex)(&pcie->reset_lock);
+	if (pcie->off_ep != ep || pcie->off_committed || !pcie->speed_suspended ||
+	    pcie->pm_transition || !pcie->speed_ready || pcie->reset_failed ||
+	    pcie->reset_unpowered || pcie->bw_ep || pcie->bw_lost ||
+	    !qcom_cesta_speed_available(pcie->cesta))
+		return -EBUSY;
+	pcie->off_committed = true;
 	return 0;
 }
 EXPORT_SYMBOL_GPL(qcom_pcie_off_ready);
@@ -3459,7 +3508,17 @@ static void qcom_pcie_off_complete(struct device *dev)
 		return;
 	scoped_guard(mutex, &pcie->reset_lock) {
 		ep = pcie->off_ep;
+		/* Retain the failed port's identity for later runtime resume. */
+		if (ep && qcom_cesta_irq_blocked(pcie->cesta)) {
+			struct pci_dev *port = pci_upstream_bridge(ep);
+
+			if (port) {
+				pcie->off_hp_devfn = port->devfn;
+				pcie->off_hp_fenced = true;
+			}
+		}
 		pcie->off_ep = NULL;
+		pcie->off_committed = false;
 		if (ep)
 			pcie->speed_suspended = false;
 	}
