@@ -2933,7 +2933,7 @@ static int qcom_pcie_bw_transact(struct qcom_pcie *pcie, struct pci_dev *port,
 
 	lockdep_assert_held(&pcie->reset_lock);
 	if (limit < 2 || limit > 3 || !target || target > limit ||
-	    !width || width > 2 || !use_lt)
+	    !width || !use_lt)
 		return -EINVAL;
 	ret = qcom_cesta_check_speed(pcie);
 	if (ret)
@@ -2941,6 +2941,7 @@ static int qcom_pcie_bw_transact(struct qcom_pcie *pcie, struct pci_dev *port,
 	ret = qcom_pcie_sample_link(port, ep, limit, &saved);
 	if (ret)
 		return ret;
+	/* A nonzero width is a constraint, not a request to resize. */
 	if (saved.width != width || (limit > 2 && saved.speed != saved.target))
 		return -EAGAIN;
 
