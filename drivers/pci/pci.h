@@ -824,6 +824,8 @@ static inline int pci_dev_set_disconnected(struct pci_dev *dev, void *unused)
 #define PCI_LINK_LBMS_SEEN	6
 #define PCI_DEV_ALLOW_BINDING 7
 #define PCI_LINK_ASPM_FAILED 8
+#define PCI_LINK_BW_RESERVED 9
+#define PCI_LINK_BW_BUSY 10
 
 static inline void pci_dev_assign_added(struct pci_dev *dev)
 {
@@ -1138,8 +1140,8 @@ int pcie_update_word_checked(struct pci_dev *dev, int reg, u16 mask, u16 value);
 int pcie_retrain_link_checked(struct pci_dev *pdev, u16 target, u8 width, bool *dispatched);
 int pcie_retrain_link(struct pci_dev *pdev, bool use_lt);
 int pcie_aspm_change_speed(struct pci_dev *port, struct pci_dev *ep, u16 target,
-			   u8 width, bool use_lt,
-			   int (*change)(struct pci_dev *, u16, bool));
+			   u8 width, enum pcie_bw_op op, u64 *cookie,
+			   int (*change)(struct pci_dev *, u16, u8));
 
 /* ASPM-related functionality we need even without CONFIG_PCIEASPM */
 void pci_save_ltr_state(struct pci_dev *dev);

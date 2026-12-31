@@ -637,6 +637,13 @@ static inline int pci_channel_offline(struct pci_dev *pdev)
  */
 #define PCI_DOMAIN_NR_NOT_SET (-1)
 
+enum pcie_bw_op {
+	PCIE_BW_SET,
+	PCIE_BW_LIMIT,
+	PCIE_BW_RESTORE,
+	PCIE_BW_CANCEL,
+};
+
 struct pci_host_bridge {
 	struct device	dev;
 	struct pci_bus	*bus;		/* Root bus */
@@ -662,14 +669,17 @@ struct pci_host_bridge {
 	int (*power_off_root_port_link)(struct pci_host_bridge *bridge,
 					struct pci_dev *dev);
 	/*
-	 * Optional, synchronous. With pci_bus_sem and ASPM lock held,
-	 * take the host reset lock, verify NLW == width before and after
-	 * change(port, target, use_lt), and verify final CLS == target.
-	 * Neither callback may re-enter PCI topology or ASPM APIs.
+	 * Optional, synchronous. With ASPM serialized and the EP pinned,
+	 * take the host reset lock, verify the negotiated width and
+	 * speed around change(port, target, width). For PM operations the
+	 * host selects the target and owns the cookie. CANCEL only forgets
+	 * the saved state and must not access hardware.
+	 * Only SET and LIMIT hold pci_bus_sem. Do not re-enter topology
+	 * or ASPM APIs.
 	 */
 	int (*change_link_speed)(struct pci_dev *port, struct pci_dev *ep,
-				 u16 target, u8 width, bool use_lt,
-				 int (*change)(struct pci_dev *, u16, bool));
+				 u16 target, u8 width, enum pcie_bw_op op, u64 *cookie,
+				 int (*change)(struct pci_dev *, u16, u8));
 	/* Advisory only; called under pci_bus_sem without waking the link. */
 	bool (*link_speed_ready)(struct pci_dev *port);
 	void		*release_data;
@@ -2324,6 +2334,9 @@ static inline unsigned int pci_irq_type(struct pci_dev *pdev)
 bool pcie_bw_scale_supported(struct pci_dev *ep);
 bool pcie_bw_scale_ready(struct pci_dev *ep);
 int pcie_bw_scale(struct pci_dev *ep, u8 speed, u8 width);
+int pcie_bw_limit(struct pci_dev *ep, u64 *cookie);
+int pcie_bw_restore(struct pci_dev *ep, u64 cookie);
+int pcie_bw_cancel(struct pci_dev *ep, u64 cookie);
 #else
 static inline bool pcie_bw_scale_supported(struct pci_dev *ep)
 {
@@ -2336,6 +2349,21 @@ static inline bool pcie_bw_scale_ready(struct pci_dev *ep)
 }
 
 static inline int pcie_bw_scale(struct pci_dev *ep, u8 speed, u8 width)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int pcie_bw_limit(struct pci_dev *ep, u64 *cookie)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int pcie_bw_restore(struct pci_dev *ep, u64 cookie)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int pcie_bw_cancel(struct pci_dev *ep, u64 cookie)
 {
 	return -EOPNOTSUPP;
 }

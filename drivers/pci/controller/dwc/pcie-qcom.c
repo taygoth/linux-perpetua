@@ -263,8 +263,9 @@ struct qcom_pcie_perst {
 #define to_qcom_pcie(x)		dev_get_drvdata((x)->dev)
 static const struct qcom_pcie_cfg cfg_kaanapali;
 static int qcom_pcie_change_link_speed(struct pci_dev *port, struct pci_dev *ep,
-				       u16 target, u8 requested_width, bool use_lt,
-				       int (*change)(struct pci_dev *, u16, bool));
+				       u16 target, u8 requested_width,
+				       enum pcie_bw_op op, u64 *cookie,
+				       int (*change)(struct pci_dev *, u16, u8));
 static bool qcom_pcie_link_speed_ready(struct pci_dev *port);
 static int qcom_pcie_reset_root_port(struct pci_host_bridge *bridge,
 				  struct pci_dev *pdev);
@@ -2961,7 +2962,7 @@ static int qcom_pcie_lower_vote(struct qcom_pcie *pcie, struct pci_dev *port,
 /* Keep full-width coverage until both the negotiated and target speeds agree. */
 static int qcom_pcie_bw_transact(struct qcom_pcie *pcie, struct pci_dev *port,
 				 struct pci_dev *ep, u16 target, u8 width, bool use_lt,
-				 int (*change)(struct pci_dev *, u16, bool), u16 limit)
+				 int (*change)(struct pci_dev *, u16, u8), u16 limit)
 {
 	struct qcom_pcie_link_sample saved, link;
 	bool managed = limit == 3;
@@ -2995,7 +2996,7 @@ static int qcom_pcie_bw_transact(struct qcom_pcie *pcie, struct pci_dev *port,
 	if (!qcom_pcie_bw_live(port, ep) || (managed && !pci_device_is_present(ep)))
 		return managed ? -ENOTRECOVERABLE : -ENODEV;
 
-	ret = change(port, target, use_lt);
+	ret = change(port, target, saved.width);
 	if (ret == -ENOTRECOVERABLE)
 		return ret;
 	err = qcom_pcie_sample_link(port, ep, limit, &link);
@@ -3031,7 +3032,7 @@ restore:
 	    link.speed > cover || link.target > cover || !pci_device_is_present(ep))
 		return -ENOTRECOVERABLE;
 	/* bwctrl also repairs TLS when CLS already equals the old speed. */
-	if (!qcom_pcie_at_speed(&link, saved.speed) && change(port, saved.speed, use_lt))
+	if (!qcom_pcie_at_speed(&link, saved.speed) && change(port, saved.speed, saved.width))
 		return -ENOTRECOVERABLE;
 	if (qcom_pcie_verify_link(port, ep, saved.speed, saved.width))
 		return -ENOTRECOVERABLE;
@@ -3068,13 +3069,16 @@ static bool qcom_pcie_link_speed_ready(struct pci_dev *port)
 
 /* The caller holds the PCI bus read, bandwidth and ASPM locks, in order. */
 static int qcom_pcie_change_link_speed(struct pci_dev *port, struct pci_dev *ep,
-				       u16 target, u8 requested_width, bool use_lt,
-				       int (*change)(struct pci_dev *, u16, bool))
+				       u16 target, u8 requested_width,
+				       enum pcie_bw_op op, u64 *cookie,
+				       int (*change)(struct pci_dev *, u16, u8))
 {
 	struct pci_host_bridge *bridge = pci_find_host_bridge(port->bus);
 	struct qcom_pcie *pcie = dev_get_drvdata(bridge->dev.parent);
 	int ret;
 
+	if (op != PCIE_BW_SET)
+		return -EOPNOTSUPP;
 	if (!ep || pci_upstream_bridge(ep) != port)
 		return -EINVAL;
 
@@ -3082,7 +3086,7 @@ static int qcom_pcie_change_link_speed(struct pci_dev *port, struct pci_dev *ep,
 	if (!qcom_pcie_speed_available(pcie, port) || ep->current_state != PCI_D0)
 		return -EBUSY;
 
-	ret = qcom_pcie_bw_transact(pcie, port, ep, target, requested_width, use_lt,
+	ret = qcom_pcie_bw_transact(pcie, port, ep, target, requested_width, true,
 				    change, pcie->pci->max_link_speed);
 	if (ret == -ENOTRECOVERABLE)
 		pcie->speed_ready = false;

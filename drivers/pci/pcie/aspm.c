@@ -209,15 +209,16 @@ static DEFINE_MUTEX(aspm_lock);
 
 /* Host reset serialization nests inside ASPM policy serialization. */
 int pcie_aspm_change_speed(struct pci_dev *port, struct pci_dev *ep, u16 target,
-			   u8 width, bool use_lt,
-			   int (*change)(struct pci_dev *, u16, bool))
+			   u8 width, enum pcie_bw_op op, u64 *cookie,
+			   int (*change)(struct pci_dev *, u16, u8))
 {
 	struct pci_host_bridge *host = pci_find_host_bridge(port->bus);
 	int ret;
 
-	lockdep_assert_held_read(&pci_bus_sem);
+	if (op == PCIE_BW_SET || op == PCIE_BW_LIMIT)
+		lockdep_assert_held_read(&pci_bus_sem);
 	mutex_lock(&aspm_lock);
-	ret = host->change_link_speed(port, ep, target, width, use_lt, change);
+	ret = host->change_link_speed(port, ep, target, width, op, cookie, change);
 	mutex_unlock(&aspm_lock);
 	return ret;
 }
