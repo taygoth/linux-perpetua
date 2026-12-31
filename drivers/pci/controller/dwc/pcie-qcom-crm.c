@@ -298,75 +298,78 @@ int crm_hw_vote_result(struct crm_hw *crm, u32 idle, u32 active, u32 expected,
 	return crm_hw_publish(crm, idle, active, bw_states, CRM_DIRECT, expected, result);
 }
 
-int crm_hw_vote(struct crm_hw *crm, u32 idle, u32 active)
+static bool crm_hw_bank_matches(struct crm_hw *crm, u32 bank)
 {
-	struct crm_result result;
-
-	return crm_hw_vote_result(crm, idle, active, 0, &result);
+	return (bank == 1 || bank == 2) &&
+	       readl(crm->base + CRM_CHN_UPDATE) == bank &&
+	       (readl(crm->base + CRM_CHN_BUSY) & 3) == bank;
 }
 
 /* Observe a late ACK and allow the usual settling time before continuing. */
 int crm_hw_confirm_bank(struct crm_hw *crm, u32 target)
 {
-	if ((target != 1 && target != 2) ||
-	    readl(crm->base + CRM_CHN_UPDATE) != target ||
-	    (readl(crm->base + CRM_CHN_BUSY) & 3) != target)
+	if (!crm_hw_bank_matches(crm, target))
 		return -EBUSY;
 
 	udelay(CRM_POLL_US);
-	if (readl(crm->base + CRM_CHN_UPDATE) != target ||
-	    (readl(crm->base + CRM_CHN_BUSY) & 3) != target)
-		return -EBUSY;
-
-	return 0;
+	return crm_hw_bank_matches(crm, target) ? 0 : -EBUSY;
 }
 
-/**
- * crm_hw_wait_perf() - Wait for CESTA to run RC0 at a performance level
- * @crm: resource manager
- * @perf: level to wait for
- *
- * Return: 0 or -ETIMEDOUT.
- */
-int crm_hw_wait_perf(struct crm_hw *crm, u32 perf)
-{
-	u32 val;
-
-	return readl_poll_timeout_atomic(crm->status + CRM_CURR_PERF_OL, val,
-					 FIELD_GET(CRM_CURR_PERF_MASK, val) == perf,
-					 10, CRM_TIMEOUT_US);
-}
-
-/* Verify our votes in a stable published bank, not just instantaneous PERF. */
-int crm_hw_check_d0(struct crm_hw *crm, u32 perf)
+/* Check a uniform D0 or OFF map without waiting for the domain to move. */
+int crm_hw_check_vote(struct crm_hw *crm, u32 bank, u32 perf)
 {
 	void __iomem *base = crm->base;
-	u32 bank = readl(base + CRM_CHN_UPDATE);
 	unsigned int state, pt;
-	u32 off, val, node;
+	u32 off, val, node, want;
+	int ret = -EIO;
 
-	if ((bank != 1 && bank != 2) || (readl(base + CRM_CHN_BUSY) & 3) != bank)
+	if (perf == CRM_PERF_L1SS)
+		return -EINVAL;
+	if (!crm_hw_bank_matches(crm, bank))
 		return -EBUSY;
 
 	for (state = 0; state < 2; state++) {
 		off = (bank - 1) * CRM_BANK_STRIDE + state * 4;
 		if (readl(base + off) != perf)
-			return -EIO;
+			goto out;
 		for (pt = 0; pt < CRM_NUM_BW; pt++) {
 			if (!crm->bw_valid[pt])
 				continue;
 			node = crm_hw_node_offset(CRM_NUM_PERF + pt);
 			val = readl(base + node + off);
+			want = perf ? crm->bw[pt] : BCM_TCS_CMD(1, 1, 0, 0);
 			/* Active-bank readback can omit COMMIT. */
-			if ((val ^ crm->bw[pt]) & ~BCM_TCS_CMD_COMMIT_MASK)
-				return -EIO;
+			if ((val ^ want) & ~BCM_TCS_CMD_COMMIT_MASK)
+				goto out;
 		}
 	}
+	ret = 0;
+out:
+	return crm_hw_bank_matches(crm, bank) ? ret : -EBUSY;
+}
 
-	if (readl(base + CRM_CHN_UPDATE) != bank || (readl(base + CRM_CHN_BUSY) & 3) != bank)
+/* CURR is asynchronous to the bank ACK. It does not establish GDSC power. */
+int crm_hw_wait_perf(struct crm_hw *crm, u32 bank, u32 perf)
+{
+	u32 val;
+	int ret;
+
+	if (!crm_hw_bank_matches(crm, bank))
 		return -EBUSY;
+	ret = readl_poll_timeout_atomic(crm->status + CRM_CURR_PERF_OL, val,
+					FIELD_GET(CRM_CURR_PERF_MASK, val) == perf,
+					10, CRM_TIMEOUT_US);
+	return crm_hw_bank_matches(crm, bank) ? ret : -EBUSY;
+}
 
-	return crm_hw_wait_perf(crm, perf);
+int crm_hw_check_d0(struct crm_hw *crm, u32 bank, u32 perf)
+{
+	int ret;
+
+	if (perf <= CRM_PERF_L1SS)
+		return -EINVAL;
+	ret = crm_hw_check_vote(crm, bank, perf);
+	return ret ?: crm_hw_wait_perf(crm, bank, perf);
 }
 
 /*
@@ -375,13 +378,15 @@ int crm_hw_check_d0(struct crm_hw *crm, u32 perf)
  * On failure, REQUESTED means the switch may still complete, whereas
  * ACKED means the switch completed but D0 was not verified.
  */
-int crm_hw_transition(struct crm_hw *crm, enum crm_step step, u32 perf,
+int crm_hw_transition(struct crm_hw *crm, enum crm_step step, u32 perf, u32 expected,
 		      struct crm_result *result)
 {
 	u32 idle = CRM_PERF_L1SS, bw_states = BIT(0) | BIT(1);
 	int ret;
 
 	*result = (struct crm_result) { .stage = CRM_PRECHECK };
+	if (!expected)
+		return -EBUSY;
 	if (perf != CRM_PERF_GEN(2))
 		return -EOPNOTSUPP;
 
@@ -399,9 +404,9 @@ int crm_hw_transition(struct crm_hw *crm, enum crm_step step, u32 perf,
 		return -EINVAL;
 	}
 
-	ret = crm_hw_publish(crm, idle, perf, bw_states, step, 0, result);
+	ret = crm_hw_publish(crm, idle, perf, bw_states, step, expected, result);
 	if (ret || step != CRM_EXIT_D0)
 		return ret;
 
-	return crm_hw_check_d0(crm, perf);
+	return crm_hw_check_d0(crm, result->target, perf);
 }

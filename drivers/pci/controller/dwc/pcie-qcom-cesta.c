@@ -114,6 +114,7 @@ struct qcom_cesta_handoff {
  * @tlmm: pin controller of the CLKREQ# line
  * @perf: performance level CESTA runs the controller at while active
  * @state: INIT until startup, RELEASED once startup is permanently disabled
+ * @bank: last acknowledged bank while the SM is running
  * @pending_bank: outstanding start or discharge bank, zero otherwise
  * @child: pinned downstream bus while config is blocked
  * @lnksta: link status offset saved before handoff
@@ -128,6 +129,7 @@ struct qcom_cesta {
 	struct device *tlmm;
 	u32 perf;
 	enum qcom_cesta_state state;
+	u32 bank;
 	unsigned int pending_bank;
 	struct pci_bus *child;
 	u16 lnksta;
@@ -299,6 +301,7 @@ static void qcom_cesta_start(struct qcom_pcie *pcie)
 		return;
 	}
 
+	cesta->bank = result.target;
 	writel(0, cesta->sm + CESTA_SM_PWR_CTRL);
 	writel(0, cesta->sm + CESTA_SM_PWR_MASK);
 	for (i = 0; i < ARRAY_SIZE(data->seq); i++)
@@ -344,6 +347,7 @@ static int qcom_cesta_discharge(struct qcom_cesta *cesta)
 
 int qcom_cesta_stop(struct qcom_pcie *pcie)
 {
+	struct crm_result result;
 	struct qcom_cesta *cesta = pcie->cesta;
 	int ret;
 
@@ -356,10 +360,12 @@ int qcom_cesta_stop(struct qcom_pcie *pcie)
 	if (!qcom_cesta_started(cesta))
 		return 0;
 
-	ret = crm_hw_vote(cesta->crm, CRM_PERF_OFF, CRM_PERF_OFF);
+	ret = crm_hw_vote_result(cesta->crm, CRM_PERF_OFF, CRM_PERF_OFF,
+				 cesta->bank, &result);
 	if (ret) {
 		cesta->state = CESTA_BROKEN;
-		dev_err(pcie->pci->dev, "CESTA release failed: %d\n", ret);
+		dev_err(pcie->pci->dev, "CESTA release failed: stage %u target %#x: %d\n",
+			result.stage, result.target, ret);
 		return ret;
 	}
 
@@ -367,6 +373,7 @@ int qcom_cesta_stop(struct qcom_pcie *pcie)
 	 * CESTA acknowledges the off vote but does not take the controller
 	 * back afterwards: the link is no longer kept through suspend.
 	 */
+	cesta->bank = 0;
 	cesta->state = CESTA_RELEASED;
 	pcie->pci->pp.bridge->suspend_keeps_link = 0;
 	pcie->pci->pp.bridge->suspend_keeps_link_always = 0;
@@ -389,7 +396,7 @@ int qcom_cesta_take_core(struct qcom_pcie *pcie)
 	if (cesta->vote == CESTA_SW)
 		return 0;
 
-	ret = crm_hw_check_d0(cesta->crm, cesta->perf);
+	ret = crm_hw_check_d0(cesta->crm, cesta->bank, cesta->perf);
 	if (ret)
 		return ret;
 
@@ -562,7 +569,9 @@ static int qcom_cesta_step(struct qcom_pcie *pcie, enum crm_step step,
 	struct crm_result result;
 	int ret;
 
-	ret = crm_hw_transition(cesta->crm, step, cesta->perf, &result);
+	ret = crm_hw_transition(cesta->crm, step, cesta->perf, cesta->bank, &result);
+	if (result.stage == CRM_ACKED)
+		cesta->bank = result.target;
 	if (stage)
 		*stage = result.stage;
 	if (result.polls)
@@ -608,7 +617,7 @@ static int qcom_cesta_confirm(struct qcom_pcie *pcie)
 	struct qcom_cesta *cesta = pcie->cesta;
 	int ret;
 
-	ret = crm_hw_check_d0(cesta->crm, cesta->perf);
+	ret = crm_hw_check_d0(cesta->crm, cesta->bank, cesta->perf);
 	if (ret)
 		return ret;
 
@@ -654,7 +663,7 @@ static int qcom_cesta_reclaim(struct qcom_pcie *pcie, bool abort)
 			goto fail;
 		cesta->handoff.mapped = false;
 	} else {
-		ret = crm_hw_check_d0(cesta->crm, cesta->perf);
+		ret = crm_hw_check_d0(cesta->crm, cesta->bank, cesta->perf);
 		if (ret)
 			goto fail;
 	}
