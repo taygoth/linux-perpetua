@@ -1893,7 +1893,7 @@ static int qcom_pcie_icc_opp_update(struct qcom_pcie *pcie)
 	struct dw_pcie *pci = pcie->pci;
 	u16 offset, status;
 
-	if (pci->pp.bridge->change_link_speed && pcie->reset_failed)
+	if (pcie->reset_unpowered || (pci->pp.bridge->change_link_speed && pcie->reset_failed))
 		return -EIO;
 
 	offset = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
@@ -1937,6 +1937,9 @@ static int qcom_pcie_reset_root_port(struct pci_host_bridge *bridge,
 
 	guard(mutex)(&pcie->reset_lock);
 
+	if (pcie->reset_unpowered)
+		return -EIO;
+
 	ret = qcom_cesta_take_core(pcie);
 	if (ret)
 		return ret;
@@ -1976,8 +1979,9 @@ static int qcom_pcie_reset_root_port(struct pci_host_bridge *bridge,
 			return ret;
 	}
 
-	/* Do not access DBI after a failed destructive reset. */
+	/* PARF needs host power; DBI link votes also need a completed reset. */
 	pcie->reset_failed = true;
+	pcie->reset_unpowered = true;
 	qcom_pcie_host_deinit(pp);
 	if (qcom_cesta_broken(pcie->cesta))
 		return -EIO;
@@ -1988,6 +1992,7 @@ static int qcom_pcie_reset_root_port(struct pci_host_bridge *bridge,
 		return ret;
 	}
 
+	pcie->reset_unpowered = false;
 	ret = dw_pcie_setup_rc(pp);
 	if (ret)
 		return ret;
@@ -2020,6 +2025,10 @@ static int qcom_pcie_reset_root_port(struct pci_host_bridge *bridge,
 static int qcom_pcie_link_transition_count(struct seq_file *s, void *data)
 {
 	struct qcom_pcie *pcie = (struct qcom_pcie *)dev_get_drvdata(s->private);
+
+	guard(mutex)(&pcie->reset_lock);
+	if (pcie->reset_unpowered)
+		return -EIO;
 
 	seq_printf(s, "L0s transition count: %u\n",
 		   readl_relaxed(pcie->mhi + PARF_DEBUG_CNT_PM_LINKST_IN_L0S));
@@ -2060,26 +2069,31 @@ static irqreturn_t qcom_pcie_global_irq_thread(int irq, void *data)
 	struct dw_pcie_rp *pp = &pcie->pci->pp;
 	struct device *dev = pcie->pci->dev;
 	struct pci_dev *port;
-	unsigned long status;
+	u32 status;
 
-	if (qcom_cesta_irq_blocked(pcie->cesta))
-		return IRQ_HANDLED;
-
-	status = readl_relaxed(pcie->parf + PARF_INT_ALL_STATUS);
-
-	writel_relaxed(status, pcie->parf + PARF_INT_ALL_CLEAR);
-
-	if (test_and_clear_bit(INT_ALL_LINK_DOWN, &status)) {
-		dev_dbg(dev, "Received Link down event\n");
-
-		mutex_lock(&pcie->reset_lock);
-		qcom_pcie_enable_outbound_blocker(pcie);
-		mutex_unlock(&pcie->reset_lock);
-
-		for_each_pci_bridge(port, pp->bridge->bus) {
-			if (pci_pcie_type(port) == PCI_EXP_TYPE_ROOT_PORT)
-				pci_host_handle_link_down(port);
+	/* Reset may turn off the clocks needed even to read PARF. */
+	scoped_guard(mutex, &pcie->reset_lock) {
+		if (pcie->reset_unpowered) {
+			/* No safe way to acknowledge a level interrupt. */
+			disable_irq_nosync(irq);
+			return IRQ_HANDLED;
 		}
+		if (qcom_cesta_irq_blocked(pcie->cesta))
+			return IRQ_HANDLED;
+
+		status = readl_relaxed(pcie->parf + PARF_INT_ALL_STATUS);
+		writel_relaxed(status, pcie->parf + PARF_INT_ALL_CLEAR);
+		if (!(status & PARF_INT_ALL_LINK_DOWN))
+			return IRQ_HANDLED;
+
+		qcom_pcie_enable_outbound_blocker(pcie);
+	}
+
+	/* Recovery can call qcom_pcie_reset_root_port() and take reset_lock. */
+	dev_dbg(dev, "Received Link down event\n");
+	for_each_pci_bridge(port, pp->bridge->bus) {
+		if (pci_pcie_type(port) == PCI_EXP_TYPE_ROOT_PORT)
+			pci_host_handle_link_down(port);
 	}
 
 	return IRQ_HANDLED;
@@ -2552,21 +2566,20 @@ static int qcom_pcie_probe(struct platform_device *pdev)
 				      "Failed to request Global IRQ\n");
 			goto err_host_deinit;
 		}
-
-		writel_relaxed(PARF_INT_ALL_LINK_DOWN | PARF_INT_MSI_DEV_0_7,
-				pcie->parf + PARF_INT_ALL_MASK);
-
-		pcie->global_irq = irq;
 	}
 
-	/* Enumeration precedes CESTA startup and the initial link vote. */
-	if (pp->bridge->change_link_speed) {
-		guard(mutex)(&pcie->reset_lock);
+	/* The IRQ thread and Root Port reset can run after enumeration. */
+	scoped_guard(mutex, &pcie->reset_lock) {
+		if (irq > 0) {
+			pcie->global_irq = irq;
+			if (!pcie->reset_unpowered)
+				writel_relaxed(PARF_INT_ALL_LINK_DOWN | PARF_INT_MSI_DEV_0_7,
+					       pcie->parf + PARF_INT_ALL_MASK);
+		}
 
 		ret = qcom_pcie_icc_opp_update(pcie);
-		pcie->speed_ready = !ret;
-	} else {
-		qcom_pcie_icc_opp_update(pcie);
+		if (pp->bridge->change_link_speed)
+			pcie->speed_ready = !ret;
 	}
 
 	/*
@@ -2947,9 +2960,13 @@ static int qcom_pcie_suspend(struct device *dev)
 	struct qcom_pcie *pcie = dev_get_drvdata(dev);
 
 	/* Drain retrains before noirq handoff; never nest pci_walk_bus(). */
-	if (pcie && pcie->pci->pp.bridge->change_link_speed) {
+	if (pcie) {
 		guard(mutex)(&pcie->reset_lock);
-		pcie->speed_suspended = true;
+
+		if (pcie->reset_unpowered)
+			return -EIO;
+		if (pcie->pci->pp.bridge->change_link_speed)
+			pcie->speed_suspended = true;
 	}
 
 	if (pcie && pcie->wake_irq > 0 && qcom_pcie_wake_armed(pcie))
