@@ -55,7 +55,7 @@
  * @pdc_mux: PCIe PDC input the CLKREQ# pin is routed to
  * @pdc_irq: PCIe PDC interrupt the input raises
  * @l1ss_timeout_us: L1.2 residency after which CESTA leaves ST1
- * @max_link_speed: fastest link speed CESTA may hold the link at
+ * @max_link_speed: highest supported D0 link generation
  */
 struct qcom_cesta_data {
 	u32 seq[13];
@@ -149,7 +149,7 @@ const struct qcom_cesta_data qcom_cesta_kaanapali = {
 	.pdc_mux = 63,
 	.pdc_irq = 10,
 	.l1ss_timeout_us = 5000,
-	.max_link_speed = 2,
+	.max_link_speed = 3,
 };
 
 int qcom_cesta_probe(struct platform_device *pdev, struct qcom_pcie *pcie,
@@ -177,11 +177,7 @@ int qcom_cesta_probe(struct platform_device *pdev, struct qcom_pcie *pcie,
 	if (resource_size(res) < CESTA_SM_START + 4)
 		return -EINVAL;
 
-	/*
-	 * The vendor stack never hands a link faster than this to CESTA, and
-	 * the hand-off was only validated at that speed. Boards that want
-	 * CESTA cap the link with max-link-speed.
-	 */
+	/* D0 can run faster than the Gen2 ceiling for DRV handoff. */
 	ret = of_pci_get_max_link_speed(dev->of_node);
 	if (ret < 0 || ret > data->max_link_speed)
 		return -EOPNOTSUPP;
@@ -1001,6 +997,9 @@ bool qcom_cesta_speed_available(const struct qcom_cesta *cesta)
 
 int qcom_cesta_check_speed(struct qcom_pcie *pcie)
 {
+	if (pcie->cesta && pcie->pci->max_link_speed == 3 &&
+	    pcie->cesta->state != CESTA_ACTIVE)
+		return -EOPNOTSUPP;
 	if (pcie->cesta && qcom_cesta_started(pcie->cesta))
 		return qcom_cesta_confirm(pcie);
 

@@ -232,7 +232,7 @@ static int pcie_bw_check(struct pci_dev *port, u16 target, u8 width)
 	if (!(status & PCI_EXP_LNKSTA_DLLLA) || (status & PCI_EXP_LNKSTA_LT))
 		return -EAGAIN;
 	if (!FIELD_GET(PCI_EXP_LNKSTA_CLS, status) ||
-	    FIELD_GET(PCI_EXP_LNKSTA_CLS, status) > 2 ||
+	    FIELD_GET(PCI_EXP_LNKSTA_CLS, status) > 3 ||
 	    FIELD_GET(PCI_EXP_LNKSTA_NLW, status) != width)
 		return -EAGAIN;
 	if (target && FIELD_GET(PCI_EXP_LNKSTA_CLS, status) != target)
@@ -252,6 +252,8 @@ static int pcie_bw_change(struct pci_dev *port, u16 target, u8 expected_width)
 
 	lockdep_assert_held_read(&pci_bus_sem);
 	ep = list_first_entry(&port->subordinate->devices, struct pci_dev, bus_list);
+	if (!target || target > 3 || !(port->supported_speeds & ep->supported_speeds & BIT(target)))
+		return -EINVAL;
 	if (pci_channel_offline(port) || pci_channel_offline(ep))
 		return -ENODEV;
 	ret = pcie_read_word_checked(port, PCI_EXP_LNKSTA, &status);
@@ -262,7 +264,7 @@ static int pcie_bw_change(struct pci_dev *port, u16 target, u8 expected_width)
 	    (status & PCI_EXP_LNKSTA_LT))
 		return -EAGAIN;
 	if (!FIELD_GET(PCI_EXP_LNKSTA_CLS, status) ||
-	    FIELD_GET(PCI_EXP_LNKSTA_CLS, status) > 2)
+	    FIELD_GET(PCI_EXP_LNKSTA_CLS, status) > 3)
 		return -EAGAIN;
 	if (test_bit(PCI_LINK_ASPM_FAILED, &ep->priv_flags))
 		return -EIO;
@@ -449,7 +451,7 @@ out:
 /**
  * pcie_bw_scale - request an exact speed on a live, direct endpoint link
  * @ep: caller-referenced endpoint, with driver teardown excluded
- * @speed: target generation (1 or 2)
+ * @speed: target generation (1 through 3)
  * @width: required negotiated lane count, not a request to resize
  *
  * Context: process context, without PCI bus or ASPM locks.
@@ -458,7 +460,7 @@ out:
  */
 int pcie_bw_scale(struct pci_dev *ep, u8 speed, u8 width)
 {
-	if (speed < 1 || speed > 2 || !width)
+	if (speed < 1 || speed > 3 || !width)
 		return -EINVAL;
 
 	return pcie_bw_request(ep, speed, width, PCIE_BW_SET, NULL);

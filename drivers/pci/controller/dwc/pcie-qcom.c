@@ -1537,7 +1537,8 @@ static int qcom_pcie_host_init(struct dw_pcie_rp *pp)
 	pp->bridge->reset_root_port = qcom_pcie_reset_root_port;
 	if (!pp->bridge->bus && pcie->cfg == &cfg_kaanapali &&
 	    of_get_pci_domain_nr(pci->dev->of_node) == 0 &&
-	    pci->max_link_speed == 2 && pci->num_lanes == 2) {
+	    pci->num_lanes == 2 && (pci->max_link_speed == 2 ||
+				    (pci->max_link_speed == 3 && pcie->cesta))) {
 		pp->bridge->link_speed_ready = qcom_pcie_link_speed_ready;
 		pp->bridge->change_link_speed = qcom_pcie_change_link_speed;
 	}
@@ -1894,7 +1895,8 @@ int qcom_pcie_vote_from_status(struct qcom_pcie *pcie, u16 status)
 
 	/* Also applies when restoring the operating point after CESTA. */
 	if (pcie->pci->pp.bridge->change_link_speed &&
-	    ((status & PCI_EXP_LNKSTA_LT) || !speed || speed > 2 || !width || width > 2))
+	    ((status & PCI_EXP_LNKSTA_LT) || !speed || speed > pcie->pci->max_link_speed ||
+	     !width || width > 2))
 		return -EAGAIN;
 
 	return qcom_pcie_set_link_vote(pcie, speed, width);
@@ -2008,11 +2010,11 @@ static int qcom_pcie_reset_root_port(struct pci_host_bridge *bridge,
 		}
 	}
 
-	/* Reset can retrain at Gen2 x2 even after a successful downshift. */
+	/* Cover the maximum training speed even after a downshift. */
 	if (bridge->change_link_speed) {
 		if (!pcie->use_pm_opp && !pcie->icc_mem)
 			return -EOPNOTSUPP;
-		ret = qcom_pcie_set_link_vote(pcie, 2, 2);
+		ret = qcom_pcie_set_link_vote(pcie, pci->max_link_speed, 2);
 		if (ret)
 			return ret;
 	}
@@ -2617,6 +2619,8 @@ static int qcom_pcie_probe(struct platform_device *pdev)
 		}
 
 		ret = qcom_pcie_icc_opp_update(pcie);
+		if (pp->bridge->change_link_speed && pci->max_link_speed == 3 && !ret)
+			ret = qcom_cesta_check_speed(pcie);
 		if (pp->bridge->change_link_speed)
 			pcie->speed_ready = !ret;
 	}
@@ -3088,6 +3092,9 @@ static bool qcom_pcie_speed_available(struct qcom_pcie *pcie, struct pci_dev *po
 	    (!pcie->use_pm_opp && !pcie->icc_mem))
 		return false;
 
+	if (pcie->pci->max_link_speed == 3 && !qcom_cesta_keeps_link(pcie->cesta))
+		return false;
+
 	return qcom_cesta_speed_available(pcie->cesta);
 }
 
@@ -3208,6 +3215,9 @@ static int qcom_pcie_change_link_speed(struct pci_dev *port, struct pci_dev *ep,
 	if (!qcom_pcie_speed_available(pcie, port) || ep->current_state != PCI_D0)
 		return -EBUSY;
 
+	if (op == PCIE_BW_SET &&
+	    (target > 3 || !(port->supported_speeds & ep->supported_speeds & BIT(target))))
+		return -EINVAL;
 	if (op == PCIE_BW_SET)
 		ret = qcom_pcie_bw_transact(pcie, port, ep, target, requested_width,
 					    NULL, change, pcie->pci->max_link_speed);
