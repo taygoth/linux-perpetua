@@ -969,6 +969,23 @@ static void ath12k_pci_free_region(struct ath12k_pci *ab_pci)
 		pci_disable_device(pci_dev);
 }
 
+/* CE IRQ work is drained by the caller before entering fast suspend. */
+static void ath12k_pci_pause_refill(struct ath12k_base *ab)
+{
+	spin_lock_bh(&ab->ce.ce_lock);
+	ab->ce_refill_paused = true;
+	spin_unlock_bh(&ab->ce.ce_lock);
+	timer_delete_sync(&ab->rx_replenish_retry);
+}
+
+static void ath12k_pci_resume_refill(struct ath12k_base *ab)
+{
+	spin_lock_bh(&ab->ce.ce_lock);
+	ab->ce_refill_paused = false;
+	spin_unlock_bh(&ab->ce.ce_lock);
+	ath12k_ce_rx_post_buf(ab);
+}
+
 static int ath12k_pci_pm_cancel(struct ath12k_pci *p)
 {
 	int ret;
@@ -1076,6 +1093,7 @@ static int ath12k_pci_pm_transition(struct ath12k_pci *p, enum ath12k_pm_owner o
 		if (p->bw_cookie || p->bw_entered)
 			goto recover;
 		p->bw_entered = true;
+		ath12k_pci_pause_refill(ab);
 		ret = ath12k_mhi_suspend(p);
 		if (!ath12k_pci_pm_live(p))
 			goto recover;
@@ -1140,6 +1158,7 @@ static int ath12k_pci_pm_step(struct ath12k_base *ab, enum ath12k_pm_owner owner
 			ath12k_pci_pm_transition(p, owner, ATH12K_PM_ABORT);
 			return -ENOTRECOVERABLE;
 		}
+		ath12k_pci_resume_refill(ab);
 		ath12k_hif_ce_irq_enable(ab);
 		ath12k_hif_irq_enable(ab);
 	}
@@ -1512,6 +1531,7 @@ void ath12k_pci_stop(struct ath12k_base *ab)
 		return;
 
 	ath12k_pci_ce_irq_disable_sync(ab);
+	ath12k_pci_pause_refill(ab);
 	ath12k_ce_cleanup_pipes(ab);
 }
 
@@ -1528,8 +1548,8 @@ int ath12k_pci_start(struct ath12k_base *ab)
 	else
 		ath12k_info(ab, "leaving PCI ASPM disabled to avoid MHI M2 problems\n");
 
+	ath12k_pci_resume_refill(ab);
 	ath12k_pci_ce_irqs_enable(ab);
-	ath12k_ce_rx_post_buf(ab);
 
 	return 0;
 }
@@ -2116,6 +2136,7 @@ static void ath12k_pci_drain_recovery(struct ath12k_base *ab)
 	cancel_work_sync(&ab->reset_work);
 	cancel_work_sync(&ab->restart_work);
 	cancel_work_sync(&ab->dump_work);
+	ath12k_pci_pause_refill(ab);
 }
 
 static void ath12k_pci_remove(struct pci_dev *pdev)

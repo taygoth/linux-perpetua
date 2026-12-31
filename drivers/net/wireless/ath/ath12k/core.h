@@ -1005,6 +1005,7 @@ struct ath12k_base {
 
 	struct ath12k_ce ce;
 	struct timer_list rx_replenish_retry;
+	bool ce_refill_paused; /* Protected by ce.ce_lock */
 	struct ath12k_hal hal;
 	/* To synchronize core_start/core_stop */
 	struct mutex core_lock;
