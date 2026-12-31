@@ -310,6 +310,7 @@ struct mhi_controller_config {
 
 /* Core-private state for the single optional BW_SCALE event ring. */
 struct mhi_bw_state {
+	wait_queue_head_t wait;
 	struct mhi_event *event;
 	struct delayed_work work;
 	struct mutex mutex; /* serialize quiesce and resume */
@@ -325,6 +326,7 @@ struct mhi_bw_state {
 	bool allow_scale;
 	u32 response;
 	bool pending;
+	bool ready;
 	bool paused;
 };
 
@@ -744,6 +746,17 @@ int mhi_pm_fast_suspend(struct mhi_controller *mhi_cntrl);
  */
 int mhi_pm_fast_resume(struct mhi_controller *mhi_cntrl);
 
+/*
+ * For a paused controller without LPM notification clients. Serialize
+ * against restart, teardown and queue reopening. Restore PCI before
+ * resume; reopen bandwidth only after successful firmware cleanup.
+ * On suspend, -EBUSY permits a new M2 wait and -EAGAIN requires draining
+ * the queue. -ENOTRECOVERABLE forbids ordinary unwind: the host may
+ * already have committed M3_FAST. Resume failure never authorizes I/O.
+ */
+int mhi_pm_fast_suspend_session(struct mhi_controller *c, u64 expected);
+int mhi_pm_fast_resume_session(struct mhi_controller *c, u64 expected);
+
 /**
  * mhi_download_rddm_image - Download ramdump image from device for
  *                           debugging purpose.
@@ -779,6 +792,11 @@ void mhi_soc_reset(struct mhi_controller *mhi_cntrl);
 
 /* Advertised in READY; requests stay queued until resume. */
 bool mhi_bw_ready(struct mhi_controller *mhi_cntrl);
+/* A READY session can exist without a negotiated BW doorbell. */
+int mhi_bw_session(struct mhi_controller *c, u64 *epoch, bool *has_db);
+/* Drain before fast suspend. -EBUSY reopens the same queue for progress. */
+int mhi_bw_pause_session(struct mhi_controller *c, u64 epoch, bool require_db);
+int mhi_bw_open_session(struct mhi_controller *c, u64 epoch, bool allow_scale);
 /* Sleepable; do not hold locks needed by bw_scale(). Starts paused. */
 void mhi_bw_quiesce(struct mhi_controller *mhi_cntrl);
 /* Drain with negative replies if the host cannot switch speeds. */

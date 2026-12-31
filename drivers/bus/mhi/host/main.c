@@ -601,19 +601,27 @@ bool mhi_bw_ready(struct mhi_controller *mhi_cntrl)
 }
 EXPORT_SYMBOL_GPL(mhi_bw_ready);
 
+void mhi_bw_invalidate_locked(struct mhi_bw_state *bw)
+{
+	lockdep_assert_held(&bw->lock);
+	bw->paused = true;
+	bw->db = NULL;
+	bw->ready = false;
+	bw->retries = 0;
+	bw->pending = false;
+	bw->deferrals = 0;
+	bw->epoch++;
+}
+
 void mhi_bw_invalidate(struct mhi_controller *mhi_cntrl)
 {
 	struct mhi_bw_state *bw = &mhi_cntrl->bw;
 	unsigned long flags;
 
 	spin_lock_irqsave(&bw->lock, flags);
-	bw->paused = true;
-	bw->db = NULL;
-	bw->retries = 0;
-	bw->pending = false;
-	bw->deferrals = 0;
-	bw->epoch++;
+	mhi_bw_invalidate_locked(bw);
 	spin_unlock_irqrestore(&bw->lock, flags);
+	wake_up_all(&bw->wait);
 }
 
 void mhi_bw_quiesce(struct mhi_controller *mhi_cntrl)
@@ -625,6 +633,7 @@ void mhi_bw_quiesce(struct mhi_controller *mhi_cntrl)
 	spin_lock_irqsave(&bw->lock, flags);
 	bw->paused = true;
 	spin_unlock_irqrestore(&bw->lock, flags);
+	wake_up_all(&bw->wait);
 	cancel_delayed_work_sync(&bw->work);
 	mutex_unlock(&bw->mutex);
 }
@@ -638,16 +647,26 @@ void mhi_bw_stop(struct mhi_controller *mhi_cntrl)
 EXPORT_SYMBOL_GPL(mhi_bw_stop);
 
 /* Called with bw.lock held. A closed gate also protects freed contexts. */
-static bool mhi_bw_has_event(struct mhi_controller *mhi_cntrl)
+static int mhi_bw_ring_state(struct mhi_controller *c)
 {
-	struct mhi_event *event = mhi_cntrl->bw.event;
-	struct mhi_event_ctxt *ctxt = &mhi_cntrl->mhi_ctxt->er_ctxt[event->er_index];
-	struct mhi_ring *ring = &event->ring;
-	dma_addr_t rp = le64_to_cpu(READ_ONCE(ctxt->rp));
+	struct mhi_event *event = c->bw.event;
+	struct mhi_event_ctxt *ctxt;
+	struct mhi_ring *ring;
+	dma_addr_t rp;
 
+	if (!event || !c->mhi_ctxt)
+		return -EIO;
+	ctxt = &c->mhi_ctxt->er_ctxt[event->er_index];
+	ring = &event->ring;
+	rp = le64_to_cpu(READ_ONCE(ctxt->rp));
 	if (!is_valid_ring_ptr(ring, rp))
-		return false;
+		return -EIO;
 	return ring->rp != mhi_to_virtual(ring, rp);
+}
+
+static bool mhi_bw_has_event(struct mhi_controller *c)
+{
+	return mhi_bw_ring_state(c) > 0;
 }
 
 void mhi_bw_kick(struct mhi_controller *mhi_cntrl)
@@ -663,6 +682,135 @@ void mhi_bw_kick(struct mhi_controller *mhi_cntrl)
 	}
 	spin_unlock_irqrestore(&bw->lock, flags);
 }
+
+static int mhi_bw_check_session(struct mhi_controller *c, u64 epoch, bool require_db)
+{
+	if (!c->bw.ready || c->bw.epoch != epoch)
+		return -ESTALE;
+	if (require_db && !c->bw.db)
+		return -ENODEV;
+	if (!MHI_IN_MISSION_MODE(c->ee) ||
+	    !((c->pm_state == MHI_PM_M0 && c->dev_state == MHI_STATE_M0) ||
+	      (c->pm_state == MHI_PM_M2 && c->dev_state == MHI_STATE_M2)))
+		return -EIO;
+	return 0;
+}
+
+int mhi_bw_session(struct mhi_controller *c, u64 *epoch, bool *has_db)
+{
+	unsigned long flags;
+	int ret;
+
+	if (!epoch || !has_db)
+		return -EINVAL;
+	read_lock_bh(&c->pm_lock);
+	spin_lock_irqsave(&c->bw.lock, flags);
+	ret = mhi_bw_check_session(c, c->bw.epoch, false);
+	if (!ret) {
+		*epoch = c->bw.epoch;
+		*has_db = !!c->bw.db;
+	}
+	spin_unlock_irqrestore(&c->bw.lock, flags);
+	read_unlock_bh(&c->pm_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mhi_bw_session);
+
+/* Identity only. This neither pins a device nor authorizes register access. */
+bool mhi_bw_session_valid(struct mhi_controller *c, u64 epoch)
+{
+	unsigned long flags;
+	bool valid;
+
+	spin_lock_irqsave(&c->bw.lock, flags);
+	valid = c->bw.ready && c->bw.epoch == epoch;
+	spin_unlock_irqrestore(&c->bw.lock, flags);
+	return valid;
+}
+
+/* Caller holds pm_lock and bw.lock. A late DMA publication is not excluded. */
+int mhi_bw_check_paused(struct mhi_controller *c, u64 epoch, bool entering)
+{
+	struct mhi_bw_state *bw = &c->bw;
+	int unread;
+
+	if (!bw->ready || bw->epoch != epoch)
+		return -ESTALE;
+	if (!bw->paused)
+		return -EIO;
+	unread = bw->db ? mhi_bw_ring_state(c) : 0;
+	if (unread < 0)
+		return unread;
+	if (entering && (bw->pending || bw->deferrals || unread))
+		return -EBUSY;
+	return 0;
+}
+
+int mhi_bw_pause_session(struct mhi_controller *c, u64 epoch, bool require_db)
+{
+	struct mhi_bw_state *bw = &c->bw;
+	unsigned long flags;
+	int ret;
+
+	mutex_lock(&bw->mutex);
+	read_lock_bh(&c->pm_lock);
+	spin_lock_irqsave(&bw->lock, flags);
+	ret = mhi_bw_check_session(c, epoch, require_db);
+	if (!ret)
+		bw->paused = true;
+	spin_unlock_irqrestore(&bw->lock, flags);
+	read_unlock_bh(&c->pm_lock);
+	if (ret)
+		goto out;
+
+	wake_up_all(&bw->wait);
+	cancel_delayed_work_sync(&bw->work);
+	read_lock_bh(&c->pm_lock);
+	spin_lock_irqsave(&bw->lock, flags);
+	ret = mhi_bw_check_session(c, epoch, require_db);
+	if (!ret)
+		ret = mhi_bw_check_paused(c, epoch, true);
+	if (ret == -EBUSY) {
+		bw->paused = false;
+		bw->retries = 0;
+	}
+	spin_unlock_irqrestore(&bw->lock, flags);
+	read_unlock_bh(&c->pm_lock);
+	if (ret == -EBUSY)
+		mhi_bw_kick(c);
+out:
+	mutex_unlock(&bw->mutex);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mhi_bw_pause_session);
+
+int mhi_bw_open_session(struct mhi_controller *c, u64 epoch, bool allow_scale)
+{
+	struct mhi_bw_state *bw = &c->bw;
+	unsigned long flags;
+	int ret;
+
+	mutex_lock(&bw->mutex);
+	read_lock_bh(&c->pm_lock);
+	spin_lock_irqsave(&bw->lock, flags);
+	ret = mhi_bw_check_session(c, epoch, allow_scale);
+	if (!ret && bw->db) {
+		if (mhi_bw_ring_state(c) < 0) {
+			ret = -EIO;
+		} else {
+			bw->allow_scale = allow_scale;
+			bw->retries = 0;
+			bw->paused = false;
+		}
+	}
+	spin_unlock_irqrestore(&bw->lock, flags);
+	read_unlock_bh(&c->pm_lock);
+	if (!ret && !READ_ONCE(bw->paused))
+		mhi_bw_kick(c);
+	mutex_unlock(&bw->mutex);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mhi_bw_open_session);
 
 bool mhi_bw_resume(struct mhi_controller *mhi_cntrl, bool allow_scale)
 {
@@ -786,12 +934,27 @@ out:
 	return more;
 }
 
+#define MHI_BW_M0_TIMEOUT_MS 2000U
+
+static bool mhi_bw_wake_done(struct mhi_controller *c, u64 epoch)
+{
+	struct mhi_bw_state *bw = &c->bw;
+	unsigned long flags;
+	bool done;
+
+	spin_lock_irqsave(&bw->lock, flags);
+	done = bw->paused || bw->epoch != epoch || READ_ONCE(c->pm_state) != MHI_PM_M2;
+	spin_unlock_irqrestore(&bw->lock, flags);
+	return done;
+}
+
 void mhi_bw_worker(struct work_struct *work)
 {
 	struct mhi_controller *mhi_cntrl = container_of(work, struct mhi_controller, bw.work.work);
 	struct mhi_bw_state *bw = &mhi_cntrl->bw;
 	unsigned long flags;
 	u64 epoch;
+	bool active;
 
 	/* M2 can be woken, but never initiate resume across an M3 fence. */
 	read_lock_bh(&mhi_cntrl->pm_lock);
@@ -805,35 +968,49 @@ void mhi_bw_worker(struct work_struct *work)
 		read_unlock_bh(&mhi_cntrl->pm_lock);
 		return;
 	}
+	mhi_cntrl->wake_get(mhi_cntrl, true);
 	spin_unlock_irqrestore(&bw->lock, flags);
 	read_unlock_bh(&mhi_cntrl->pm_lock);
 
-	if (mhi_device_get_sync(mhi_cntrl->mhi_dev))
-		goto retry;
+	wait_event_timeout(bw->wait, mhi_bw_wake_done(mhi_cntrl, epoch),
+			   msecs_to_jiffies(min_t(unsigned int, mhi_cntrl->timeout_ms,
+						  MHI_BW_M0_TIMEOUT_MS)));
+	read_lock_bh(&mhi_cntrl->pm_lock);
+	spin_lock_irqsave(&bw->lock, flags);
+	active = mhi_bw_active(mhi_cntrl, epoch);
+	spin_unlock_irqrestore(&bw->lock, flags);
+	read_unlock_bh(&mhi_cntrl->pm_lock);
+	if (!active)
+		goto put_wake;
 	if (mhi_cntrl->runtime_get(mhi_cntrl) < 0) {
 		/* Balance pm_runtime_get() even on error. */
 		mhi_cntrl->runtime_put(mhi_cntrl);
-		mhi_device_put(mhi_cntrl->mhi_dev);
-		goto retry;
+		active = false;
+		goto put_wake;
 	}
 	while (mhi_bw_process(mhi_cntrl, epoch))
 		cond_resched();
 	mhi_cntrl->runtime_put(mhi_cntrl);
-	mhi_device_put(mhi_cntrl->mhi_dev);
+put_wake:
+	read_lock_bh(&mhi_cntrl->pm_lock);
 	spin_lock_irqsave(&bw->lock, flags);
-	if (epoch == bw->epoch)
-		bw->retries = 0;
-	spin_unlock_irqrestore(&bw->lock, flags);
-	return;
+	/* Balance the vote but do not clear a stale doorbell after reset. */
+	mhi_cntrl->wake_put(mhi_cntrl, epoch != bw->epoch);
 
-retry:
 	/* An unread TRE need not generate a second interrupt. */
-	spin_lock_irqsave(&bw->lock, flags);
-	if (epoch == bw->epoch && !bw->paused && bw->retries < 2) {
-		bw->retries++;
-		schedule_delayed_work(&bw->work, 1);
+	if (epoch == bw->epoch && !bw->paused) {
+		if (active) {
+			bw->retries = 0;
+		} else if (bw->retries < 2) {
+			bw->retries++;
+			schedule_delayed_work(&bw->work, 1);
+		} else {
+			dev_warn_ratelimited(&mhi_cntrl->mhi_dev->dev,
+					     "BW wake retries exhausted\n");
+		}
 	}
 	spin_unlock_irqrestore(&bw->lock, flags);
+	read_unlock_bh(&mhi_cntrl->pm_lock);
 }
 
 static int parse_xfer_event(struct mhi_controller *mhi_cntrl,

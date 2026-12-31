@@ -1054,6 +1054,7 @@ int mhi_register_controller(struct mhi_controller *mhi_cntrl,
 
 	mhi_cntrl->bw = (struct mhi_bw_state) { .paused = true };
 	spin_lock_init(&mhi_cntrl->bw.lock);
+	init_waitqueue_head(&mhi_cntrl->bw.wait);
 	mutex_init(&mhi_cntrl->bw.mutex);
 	INIT_DELAYED_WORK(&mhi_cntrl->bw.work, mhi_bw_worker);
 
