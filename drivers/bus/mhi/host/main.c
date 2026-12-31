@@ -611,6 +611,7 @@ void mhi_bw_invalidate(struct mhi_controller *mhi_cntrl)
 	bw->db = NULL;
 	bw->retries = 0;
 	bw->pending = false;
+	bw->deferrals = 0;
 	bw->epoch++;
 	spin_unlock_irqrestore(&bw->lock, flags);
 }
@@ -655,7 +656,8 @@ void mhi_bw_kick(struct mhi_controller *mhi_cntrl)
 	unsigned long flags;
 
 	spin_lock_irqsave(&bw->lock, flags);
-	if (bw->db && !bw->paused && (bw->pending || mhi_bw_has_event(mhi_cntrl))) {
+	if (bw->db && !bw->paused && (bw->pending || bw->deferrals ||
+				       mhi_bw_has_event(mhi_cntrl))) {
 		bw->work_epoch = bw->epoch;
 		schedule_delayed_work(&bw->work, 0);
 	}
@@ -714,6 +716,7 @@ static bool mhi_bw_process(struct mhi_controller *mhi_cntrl, u64 epoch)
 	unsigned long flags;
 	bool more = false;
 	bool allow_scale;
+	u8 speed, width;
 	u32 status;
 	int ret;
 
@@ -723,6 +726,8 @@ static bool mhi_bw_process(struct mhi_controller *mhi_cntrl, u64 epoch)
 		goto out;
 	if (bw->pending)
 		goto reply;
+	if (bw->deferrals)
+		goto dispatch;
 	if (!mhi_bw_has_event(mhi_cntrl))
 		goto out;
 
@@ -737,21 +742,37 @@ static bool mhi_bw_process(struct mhi_controller *mhi_cntrl, u64 epoch)
 		more = true;
 		goto out;
 	}
+	bw->seq = MHI_TRE_GET_EV_BW_SEQ(&tre);
+	bw->speed = MHI_TRE_GET_EV_LINKSPEED(&tre);
+	bw->width = MHI_TRE_GET_EV_LINKWIDTH(&tre);
+dispatch:
+	speed = bw->speed;
+	width = bw->width;
 	allow_scale = bw->allow_scale;
 	spin_unlock_irqrestore(&bw->lock, flags);
 	read_unlock_bh(&mhi_cntrl->pm_lock);
 
 	ret = -EIO;
 	if (allow_scale)
-		ret = mhi_cntrl->bw_scale(mhi_cntrl, MHI_TRE_GET_EV_LINKSPEED(&tre),
-					  MHI_TRE_GET_EV_LINKWIDTH(&tre));
+		ret = mhi_cntrl->bw_scale(mhi_cntrl, speed, width);
 	status = !ret ? 0 : (ret == -EINVAL ? 1 : 0xf);
 
 	read_lock_bh(&mhi_cntrl->pm_lock);
 	spin_lock_irqsave(&bw->lock, flags);
 	if (bw->epoch != epoch)
 		goto out;
-	bw->response = FIELD_PREP(GENMASK(11, 8), status) | MHI_TRE_GET_EV_BW_SEQ(&tre);
+	/*
+	 * Only contention before dispatch can replay the consumed request.
+	 * Keep it ahead of the ring and let resume re-kick a paused worker.
+	 */
+	if (ret == -EDEADLK && bw->deferrals < 3) {
+		bw->deferrals++;
+		if (!bw->paused)
+			schedule_delayed_work(&bw->work, 1);
+		goto out;
+	}
+	bw->deferrals = 0;
+	bw->response = FIELD_PREP(GENMASK(11, 8), status) | bw->seq;
 	bw->pending = true; /* ACK for sequence zero is itself zero. */
 	if (!mhi_bw_active(mhi_cntrl, epoch))
 		goto out;
@@ -779,7 +800,7 @@ void mhi_bw_worker(struct work_struct *work)
 	if (!bw->db || bw->paused || epoch != bw->epoch ||
 	    !MHI_IN_MISSION_MODE(mhi_cntrl->ee) ||
 	    (mhi_cntrl->pm_state != MHI_PM_M0 && mhi_cntrl->pm_state != MHI_PM_M2) ||
-	    (!bw->pending && !mhi_bw_has_event(mhi_cntrl))) {
+	    (!bw->pending && !bw->deferrals && !mhi_bw_has_event(mhi_cntrl))) {
 		spin_unlock_irqrestore(&bw->lock, flags);
 		read_unlock_bh(&mhi_cntrl->pm_lock);
 		return;

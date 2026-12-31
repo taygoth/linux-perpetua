@@ -318,6 +318,10 @@ struct mhi_bw_state {
 	u64 epoch;
 	u64 work_epoch;
 	u8 retries;
+	u8 deferrals;
+	u8 seq;
+	u8 speed;
+	u8 width;
 	bool allow_scale;
 	u32 response;
 	bool pending;
@@ -401,7 +405,8 @@ struct mhi_bw_state {
  * @no_m3: Device doesn't support M3 state
  * @irq_flags: irq flags passed to request_irq (optional)
  * @mru: the default MRU for the MHI device
- * @bw_scale: Sleepable link change; 0 success, -EINVAL invalid, else NACK
+ * @bw_scale: Sleepable link change; -EDEADLK only before dispatch,
+ *	0 success, -EINVAL invalid, other failures NACK
  * @bw: Private bandwidth scaling state
  *
  * Fields marked as (required) need to be populated by the controller driver
