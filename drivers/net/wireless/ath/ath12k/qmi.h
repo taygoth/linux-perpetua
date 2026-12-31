@@ -139,7 +139,7 @@ struct ath12k_qmi {
 	struct ath12k_base *ab;
 	struct qmi_handle handle;
 	struct sockaddr_qrtr sq;
-	bool server_live; /* sq and server_live protected by recovery_lock */
+	struct qmi_service *server; /* Identity only, protected with sq by recovery_lock */
 	struct work_struct event_work;
 	struct workqueue_struct *event_wq;
 	struct list_head event_list;
@@ -690,6 +690,7 @@ static inline bool ath12k_qmi_get_event_block(struct ath12k_qmi *qmi)
 
 int ath12k_qmi_firmware_start(struct ath12k_base *ab,
 			      enum ath12k_qmi_firmware_mode mode);
+bool ath12k_qmi_retire_server(struct ath12k_qmi *qmi, int gen);
 void ath12k_qmi_firmware_stop(struct ath12k_base *ab);
 void ath12k_qmi_deinit_service(struct ath12k_base *ab);
 int ath12k_qmi_init_service(struct ath12k_base *ab);

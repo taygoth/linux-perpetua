@@ -4108,7 +4108,7 @@ ath12k_qmi_driver_event_post(struct ath12k_qmi *qmi,
 		struct ath12k_base *ab = qmi->ab;
 
 		guard(spinlock_irqsave)(&ab->recovery_lock);
-		if (!qmi->server_live || src->sq_node != qmi->sq.sq_node ||
+		if (!qmi->server || src->sq_node != qmi->sq.sq_node ||
 		    src->sq_port != qmi->sq.sq_port) {
 			kfree(event);
 			return -ESTALE;
@@ -4534,13 +4534,28 @@ static int ath12k_qmi_ops_new_server(struct qmi_handle *qmi_hdl,
 		 */
 		atomic_inc(&ab->fw_generation);
 		qmi->sq = server;
-		qmi->server_live = true;
+		qmi->server = service;
 	}
 
 	ath12k_dbg(ab, ATH12K_DBG_QMI, "qmi wifi fw qmi service connected\n");
 	ath12k_qmi_driver_event_post(qmi, ATH12K_QMI_EVENT_SERVER_ARRIVE, NULL);
 
 	return ret;
+}
+
+/* Full OFF already stopped the old transport. Retire its service before
+ * the next MHI READY, so the old QRTR BYE cannot stop the replacement.
+ */
+bool ath12k_qmi_retire_server(struct ath12k_qmi *qmi, int gen)
+{
+	struct ath12k_base *ab = qmi->ab;
+
+	guard(spinlock_irqsave)(&ab->recovery_lock);
+	if (!qmi->server || gen != atomic_read(&ab->fw_generation))
+		return false;
+	qmi->server = NULL;
+	atomic_inc(&ab->fw_generation);
+	return true;
 }
 
 static void ath12k_qmi_ops_del_server(struct qmi_handle *qmi_hdl,
@@ -4553,10 +4568,9 @@ static void ath12k_qmi_ops_del_server(struct qmi_handle *qmi_hdl,
 
 	{
 		guard(spinlock_irqsave)(&ab->recovery_lock);
-		if (!qmi->server_live || service->node != qmi->sq.sq_node ||
-		    service->port != qmi->sq.sq_port)
+		if (service != qmi->server)
 			return;
-		qmi->server_live = false;
+		qmi->server = NULL;
 		atomic_inc(&ab->fw_generation);
 	}
 

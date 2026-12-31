@@ -257,7 +257,7 @@ static int __maybe_unused qcom_mhi_qrtr_pm_resume_early(struct device *dev)
 	struct mhi_device *mhi_dev = container_of(dev, struct mhi_device, dev);
 	struct qrtr_mhi_dev *qdev = dev_get_drvdata(dev);
 	struct mhi_controller *c = mhi_dev->mhi_cntrl;
-	u64 epoch;
+	u64 epoch = 0;
 	bool db;
 	int rc;
 
@@ -272,8 +272,11 @@ static int __maybe_unused qcom_mhi_qrtr_pm_resume_early(struct device *dev)
 			goto failed;
 		}
 		rc = mhi_bw_session(c, &epoch, &db);
-		if (rc)
+		if (rc) {
+			dev_err(dev, "IPCR: no READY session after epoch %llu: %d\n",
+				qdev->epoch, rc);
 			goto failed;
+		}
 		/* A new peer cannot return the old node's flow credits. */
 		if (epoch != qdev->epoch) {
 			qrtr_endpoint_unregister(&qdev->ep);
@@ -297,6 +300,7 @@ static int __maybe_unused qcom_mhi_qrtr_pm_resume_early(struct device *dev)
 	if (rc)
 		goto failed;
 	if (qdev->cold && !mhi_bw_session_valid(c, epoch)) {
+		dev_err(dev, "IPCR: epoch %llu lost during rebind\n", epoch);
 		rc = -ESTALE;
 		goto failed;
 	}

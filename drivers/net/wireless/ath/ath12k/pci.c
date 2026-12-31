@@ -2138,6 +2138,8 @@ static int ath12k_pci_off_stop(struct ath12k_pci *p)
 	if (ret)
 		return ret;
 	ath12k_pci_bw_control(ab, ATH12K_BW_STOP);
+	if (!ath12k_qmi_retire_server(&ab->qmi, p->off_generation))
+		return -ESTALE;
 	clear_bit(ATH12K_PCI_FLAG_INIT_DONE, &p->flags);
 	ret = ath12k_pci_sw_reset(ab, false);
 	if (ret)
