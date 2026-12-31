@@ -2869,28 +2869,140 @@ static int qcom_pcie_drv_resume(struct qcom_pcie *pcie)
 	return ret;
 }
 
-static int qcom_pcie_speed_status(struct pci_dev *port, u16 target, u8 requested_width,
-				  bool after)
+struct qcom_pcie_link_sample {
+	u16 speed;
+	u16 target;
+	u8 width;
+};
+
+static bool qcom_pcie_bw_live(struct pci_dev *port, struct pci_dev *ep)
 {
-	u32 speed, width;
-	u16 status;
+	return !pci_channel_offline(port) && !pci_channel_offline(ep) &&
+	       READ_ONCE(port->current_state) == PCI_D0 && READ_ONCE(ep->current_state) == PCI_D0 &&
+	       !test_bit(PCI_LINK_ASPM_FAILED, &ep->priv_flags);
+}
 
-	if (pcie_capability_read_word(port, PCI_EXP_LNKSTA, &status) || status == 0xffff)
-		return -EIO;
+/* A failed change can leave TLS ahead of the negotiated link speed. */
+static int qcom_pcie_sample_link(struct pci_dev *port, struct pci_dev *ep,
+				 u16 limit, struct qcom_pcie_link_sample *link)
+{
+	u16 status, ctl;
+	int ret;
 
-	speed = FIELD_GET(PCI_EXP_LNKSTA_CLS, status);
-	width = FIELD_GET(PCI_EXP_LNKSTA_NLW, status);
-	dev_dbg(&port->dev, "%s: Gen%u x%u, requested Gen%u x%u (LnkSta %#x)\n",
-		after ? "after" : "before", speed, width, target, requested_width, status);
+	if (!qcom_pcie_bw_live(port, ep))
+		return -ENODEV;
+	ret = pcie_read_word_checked(port, PCI_EXP_LNKSTA, &status);
+	if (ret)
+		return ret;
 	if (!(status & PCI_EXP_LNKSTA_DLLLA))
 		return -ENOLINK;
 	if (status & PCI_EXP_LNKSTA_LT)
 		return -EBUSY;
-	if (!speed || speed > 2 || !width || width > 2 || width != requested_width ||
-	    (after && speed != target))
+	link->speed = FIELD_GET(PCI_EXP_LNKSTA_CLS, status);
+	link->width = FIELD_GET(PCI_EXP_LNKSTA_NLW, status);
+	/* The fixed Gen2 policy only needs the negotiated link status. */
+	link->target = 0;
+	if (limit > 2) {
+		if (!qcom_pcie_bw_live(port, ep))
+			return -ENODEV;
+		ret = pcie_read_word_checked(port, PCI_EXP_LNKCTL2, &ctl);
+		if (ret)
+			return ret;
+		link->target = FIELD_GET(PCI_EXP_LNKCTL2_TLS, ctl);
+	}
+	if (!link->speed || link->speed > limit || !link->width || link->width > 2 ||
+	    (limit > 2 && (!link->target || link->target > limit)))
 		return -EAGAIN;
 
-	return 0;
+	return qcom_pcie_bw_live(port, ep) ? 0 : -ENODEV;
+}
+
+static bool qcom_pcie_at_speed(const struct qcom_pcie_link_sample *link, u16 speed)
+{
+	return link->speed == speed && link->target == speed;
+}
+
+/* Keep full-width coverage until both the negotiated and target speeds agree. */
+static int qcom_pcie_bw_transact(struct qcom_pcie *pcie, struct pci_dev *port,
+				 struct pci_dev *ep, u16 target, u8 width, bool use_lt,
+				 int (*change)(struct pci_dev *, u16, bool), u16 limit)
+{
+	struct qcom_pcie_link_sample saved, link;
+	u32 cover;
+	int ret, err;
+
+	lockdep_assert_held(&pcie->reset_lock);
+	if (limit < 2 || limit > 3 || !target || target > limit ||
+	    !width || width > 2 || !use_lt)
+		return -EINVAL;
+	ret = qcom_cesta_check_speed(pcie);
+	if (ret)
+		return ret;
+	ret = qcom_pcie_sample_link(port, ep, limit, &saved);
+	if (ret)
+		return ret;
+	if (saved.width != width || (limit > 2 && saved.speed != saved.target))
+		return -EAGAIN;
+
+	cover = max_t(u32, 2, max(saved.speed, target));
+	ret = qcom_pcie_set_link_vote(pcie, cover, 2);
+	if (ret)
+		return limit > 2 ? -ENOTRECOVERABLE : ret;
+	if (limit > 2) {
+		ret = qcom_cesta_set_perf(pcie, cover);
+		if (ret)
+			return ret;
+	}
+	if (!qcom_pcie_bw_live(port, ep))
+		return -ENODEV;
+
+	ret = change(port, target, use_lt);
+	if (ret == -ENOTRECOVERABLE)
+		return ret;
+	err = qcom_pcie_sample_link(port, ep, limit, &link);
+	if (err)
+		return limit > 2 ? -ENOTRECOVERABLE : (ret ?: err);
+	if (limit == 2) {
+		/* Fixed D0: retain the covering vote on any failure. */
+		if (!ret && (link.speed != target || link.width != width))
+			ret = -EAGAIN;
+		if (ret || (target == 2 && width == 2))
+			return ret;
+		return qcom_pcie_set_link_vote(pcie, target, width);
+	}
+
+	if (link.speed > cover || link.target > cover)
+		return -ENOTRECOVERABLE;
+	if (!ret && (!qcom_pcie_at_speed(&link, target) || link.width != width))
+		ret = -EAGAIN;
+	if (ret) {
+		/* bwctrl also repairs TLS when CLS already equals the old speed. */
+		if (!qcom_pcie_at_speed(&link, saved.speed)) {
+			if (qcom_cesta_check_speed(pcie) || !qcom_pcie_bw_live(port, ep) ||
+			    change(port, saved.speed, use_lt) ||
+			    qcom_pcie_sample_link(port, ep, limit, &link) ||
+			    !qcom_pcie_at_speed(&link, saved.speed))
+				return -ENOTRECOVERABLE;
+		}
+		target = saved.speed;
+	}
+
+	/* Do not reduce either vote before verifying the resulting link. */
+	if (target < 3 && cover > 2) {
+		err = qcom_cesta_set_perf(pcie, 2);
+		if (err)
+			return -ENOTRECOVERABLE;
+		if (qcom_pcie_sample_link(port, ep, limit, &link) ||
+		    !qcom_pcie_at_speed(&link, target) ||
+		    qcom_pcie_set_link_vote(pcie, 2, 2))
+			return -ENOTRECOVERABLE;
+		if (link.width != width && !ret)
+			return -EAGAIN;
+	} else if (qcom_cesta_check_speed(pcie)) {
+		return -ENOTRECOVERABLE;
+	}
+
+	return ret;
 }
 
 /* Under reset_lock; do not touch config space or wake hardware at probe. */
@@ -2925,36 +3037,16 @@ static int qcom_pcie_change_link_speed(struct pci_dev *port, struct pci_dev *ep,
 {
 	struct pci_host_bridge *bridge = pci_find_host_bridge(port->bus);
 	struct qcom_pcie *pcie = dev_get_drvdata(bridge->dev.parent);
-	int ret, status;
 
-	if (!ep || pci_upstream_bridge(ep) != port || !target || target > 2)
+	if (!ep || pci_upstream_bridge(ep) != port)
 		return -EINVAL;
 
 	guard(mutex)(&pcie->reset_lock);
 	if (!qcom_pcie_speed_available(pcie, port) || ep->current_state != PCI_D0)
 		return -EBUSY;
 
-	ret = qcom_cesta_check_speed(pcie);
-	if (ret)
-		return ret;
-
-	ret = qcom_pcie_speed_status(port, target, requested_width, false);
-	if (ret)
-		return ret;
-
-	/* Cover either direction and any width negotiated during retrain. */
-	ret = qcom_pcie_set_link_vote(pcie, 2, 2);
-	if (ret)
-		return ret;
-
-	ret = change(port, target, use_lt);
-
-	/* Keep the Gen2 x2 vote unless the new operating point is certain. */
-	status = qcom_pcie_speed_status(port, target, requested_width, true);
-	if (ret || status || (target == 2 && requested_width == 2))
-		return ret ?: status;
-
-	return qcom_pcie_set_link_vote(pcie, target, requested_width);
+	return qcom_pcie_bw_transact(pcie, port, ep, target, requested_width, use_lt,
+				     change, pcie->pci->max_link_speed);
 }
 
 static int qcom_pcie_suspend(struct device *dev)
