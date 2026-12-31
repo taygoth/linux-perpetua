@@ -1196,6 +1196,8 @@ int ath12k_wow_op_resume(struct ieee80211_hw *hw)
 		return 0;
 
 	ret = ath12k_hif_pm_step(ar->ab, ATH12K_PM_MAC, ATH12K_PM_EXIT);
+	if (ar->ab->hif.bw_retained && ret == -EINPROGRESS)
+		return 0;
 	if (ret) {
 		ath12k_warn(ar->ab, "failed to resume hif: %d\n", ret);
 		goto exit;
@@ -1247,13 +1249,16 @@ int ath12k_wow_op_resume(struct ieee80211_hw *hw)
 	}
 
 	ret = ath12k_hif_pm_step(ar->ab, ATH12K_PM_MAC, ATH12K_PM_FINISH);
+	if (ar->ab->hif.bw_retained && ret == -EINPROGRESS)
+		return 0;
 	if (ret)
 		goto exit;
 	return 0;
 
 exit:
 	if (ar->ab->hif.bw_retained) {
-		ath12k_hif_pm_step(ar->ab, ATH12K_PM_MAC, ATH12K_PM_ABORT);
+		if (ath12k_hif_pm_step(ar->ab, ATH12K_PM_MAC, ATH12K_PM_ABORT) == -EINPROGRESS)
+			return 0;
 		return ret ?: -EIO;
 	}
 	if (ah->state != ATH12K_HW_STATE_ON) {

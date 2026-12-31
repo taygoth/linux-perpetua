@@ -129,6 +129,8 @@ struct ath12k_pci {
 	bool bw_capable;
 	bool link_unconfirmed;
 	bool cancel_pending;
+	bool restore_pending;
+	struct delayed_work restore_work;
 	bool bw_entered;
 	bool bw_prepared;
 	bool bw_enabled;
