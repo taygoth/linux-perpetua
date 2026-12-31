@@ -285,7 +285,7 @@ static int pcie_bw_change(struct pci_dev *port, u16 target, bool use_lt)
 	if (!ret)
 		ret = pcie_update_word_checked(port, PCI_EXP_LNKCTL2, PCI_EXP_LNKCTL2_TLS, target);
 	if (!ret)
-		ret = pcie_retrain_link_checked(port, target, width);
+		ret = pcie_retrain_link_checked(port, target, width, NULL);
 	if (parent) {
 		err = pcie_update_word_checked(port, PCI_EXP_LNKCTL, PCI_EXP_LNKCTL_ASPMC, parent);
 		if (err) {

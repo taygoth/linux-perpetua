@@ -1135,7 +1135,7 @@ pci_ers_result_t pcie_do_recovery(struct pci_dev *dev,
 bool pcie_wait_for_link(struct pci_dev *pdev, bool active);
 int pcie_read_word_checked(struct pci_dev *dev, int reg, u16 *val);
 int pcie_update_word_checked(struct pci_dev *dev, int reg, u16 mask, u16 value);
-int pcie_retrain_link_checked(struct pci_dev *pdev, u16 target, u8 width);
+int pcie_retrain_link_checked(struct pci_dev *pdev, u16 target, u8 width, bool *dispatched);
 int pcie_retrain_link(struct pci_dev *pdev, bool use_lt);
 int pcie_aspm_change_speed(struct pci_dev *port, struct pci_dev *ep, u16 target,
 			   u8 width, bool use_lt,

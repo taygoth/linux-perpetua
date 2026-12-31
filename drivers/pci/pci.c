@@ -4615,7 +4615,8 @@ int pcie_read_word_checked(struct pci_dev *dev, int reg, u16 *val)
 }
 
 /* Like the locked capability accessor, but never write back an error read. */
-int pcie_update_word_checked(struct pci_dev *dev, int reg, u16 mask, u16 value)
+static int __pcie_update_word_checked(struct pci_dev *dev, int reg, u16 mask, u16 value,
+				      bool *dispatched)
 {
 	unsigned long flags;
 	u16 val;
@@ -4625,6 +4626,8 @@ int pcie_update_word_checked(struct pci_dev *dev, int reg, u16 mask, u16 value)
 	ret = pcie_read_word_checked(dev, reg, &val);
 	if (!ret) {
 		val = (val & ~mask) | value;
+		if (dispatched)
+			*dispatched = true;
 		ret = pcibios_err_to_errno(pcie_capability_write_word(dev, reg, val));
 	}
 	/* Retrain Link may self-clear. Verify persistent fields only. */
@@ -4635,6 +4638,11 @@ int pcie_update_word_checked(struct pci_dev *dev, int reg, u16 mask, u16 value)
 	}
 	spin_unlock_irqrestore(&dev->pcie_cap_lock, flags);
 	return ret;
+}
+
+int pcie_update_word_checked(struct pci_dev *dev, int reg, u16 mask, u16 value)
+{
+	return __pcie_update_word_checked(dev, reg, mask, value, NULL);
 }
 
 /**
@@ -4689,7 +4697,8 @@ static int pcie_wait_negotiated(struct pci_dev *pdev, u16 target, u8 width)
 }
 
 /* A zero target preserves the status-only semantics of pcie_retrain_link(). */
-static int __pcie_retrain_link(struct pci_dev *pdev, bool use_lt, u16 target, u8 width)
+static int __pcie_retrain_link(struct pci_dev *pdev, bool use_lt, u16 target, u8 width,
+			       bool *dispatched)
 {
 	u16 status, status2;
 	int rc, err;
@@ -4701,7 +4710,8 @@ static int __pcie_retrain_link(struct pci_dev *pdev, bool use_lt, u16 target, u8
 		return rc;
 
 	if (target) {
-		rc = pcie_update_word_checked(pdev, PCI_EXP_LNKCTL, 0, PCI_EXP_LNKCTL_RL);
+		rc = __pcie_update_word_checked(pdev, PCI_EXP_LNKCTL, 0,
+						PCI_EXP_LNKCTL_RL, dispatched);
 		if (rc)
 			return rc;
 	} else {
@@ -4739,11 +4749,13 @@ static int __pcie_retrain_link(struct pci_dev *pdev, bool use_lt, u16 target, u8
 	return rc ?: err;
 }
 
-int pcie_retrain_link_checked(struct pci_dev *pdev, u16 target, u8 width)
+int pcie_retrain_link_checked(struct pci_dev *pdev, u16 target, u8 width, bool *dispatched)
 {
+	if (dispatched)
+		*dispatched = false;
 	if (!target || !width)
 		return -EINVAL;
-	return __pcie_retrain_link(pdev, true, target, width);
+	return __pcie_retrain_link(pdev, true, target, width, dispatched);
 }
 
 /**
@@ -4765,7 +4777,7 @@ int pcie_retrain_link_checked(struct pci_dev *pdev, u16 target, u8 width)
  */
 int pcie_retrain_link(struct pci_dev *pdev, bool use_lt)
 {
-	return __pcie_retrain_link(pdev, use_lt, 0, 0);
+	return __pcie_retrain_link(pdev, use_lt, 0, 0, NULL);
 }
 
 /**
