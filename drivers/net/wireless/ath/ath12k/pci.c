@@ -997,8 +997,9 @@ static bool ath12k_pci_bw_control(struct ath12k_base *ab, enum ath12k_bw_op op)
 			  test_bit(ATH12K_PCI_FLAG_MULTI_MSI_VECTORS, &ab_pci->flags) &&
 			  !test_bit(ATH12K_PCI_ASPM_RESTORE, &ab_pci->flags) &&
 			  ab_pci->bw_aspm_ok && mhi_bw_ready(ab_pci->mhi_ctrl) &&
-			  pcie_bw_scale_supported(ab_pci->pdev) &&
-			  (op != ATH12K_BW_START || pcie_bw_scale_ready(ab_pci->pdev));
+			  (op != ATH12K_BW_START ||
+			   (pcie_bw_scale_supported(ab_pci->pdev) &&
+			    pcie_bw_scale_ready(ab_pci->pdev)));
 
 		/* READY may already have attracted a request. Don't strand it. */
 		ab_pci->bw_started = mhi_bw_resume(ab_pci->mhi_ctrl, enabled);
