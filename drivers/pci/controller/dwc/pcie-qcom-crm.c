@@ -216,7 +216,9 @@ static int crm_hw_publish(struct crm_hw *crm, u32 idle, u32 active, u32 bw_state
 
 	*result = (struct crm_result) { .stage = CRM_PRECHECK };
 	update = readl(base + CRM_CHN_UPDATE);
-	result->busy = readl(base + CRM_CHN_BUSY);
+	result->initial_update = update;
+	result->initial_busy = readl(base + CRM_CHN_BUSY);
+	result->busy = result->initial_busy;
 	if (update > 2 || (result->busy & 3) != update ||
 	    (!update && step != CRM_DIRECT) || (expected && update != expected))
 		return -EBUSY;

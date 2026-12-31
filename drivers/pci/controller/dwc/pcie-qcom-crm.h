@@ -32,6 +32,8 @@ enum crm_stage {
 
 struct crm_result {
 	enum crm_stage stage;
+	u32 initial_update;
+	u32 initial_busy;
 	u32 target;
 	u32 busy;
 	u32 polls;

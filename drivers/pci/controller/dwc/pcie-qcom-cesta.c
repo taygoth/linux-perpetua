@@ -293,8 +293,9 @@ static void qcom_cesta_start(struct qcom_pcie *pcie)
 		 */
 		pci->pp.bridge->suspend_keeps_link = 0;
 		pci->pp.bridge->suspend_keeps_link_always = 0;
-		dev_warn(pci->dev, "CESTA not started: stage %u target %#x busy %#x: %d\n",
-			 result.stage, result.target, result.busy, ret);
+		dev_warn(pci->dev, "CESTA not started: stage %u initial %#x/%#x target %#x busy %#x: %d\n",
+			 result.stage, result.initial_update, result.initial_busy,
+			 result.target, result.busy, ret);
 		return;
 	}
 
@@ -567,8 +568,9 @@ static int qcom_cesta_step(struct qcom_pcie *pcie, enum crm_step step,
 	if (result.polls)
 		dev_dbg(dev, "CRM guard: %u polls, %llu ns\n", result.polls, result.elapsed_ns);
 	if (ret)
-		dev_err(dev, "CRM step %u stage %u target %#x busy %#x: %d\n",
-			step, result.stage, result.target, result.busy, ret);
+		dev_err(dev, "CRM step %u stage %u initial %#x/%#x target %#x busy %#x: %d\n",
+			step, result.stage, result.initial_update, result.initial_busy,
+			result.target, result.busy, ret);
 	return ret;
 }
 
