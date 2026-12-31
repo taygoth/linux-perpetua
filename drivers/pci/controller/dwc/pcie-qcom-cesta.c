@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /* Qualcomm PCIe state manager (CESTA) */
 
+#include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/interconnect.h>
 #include <linux/interrupt.h>
@@ -507,6 +508,10 @@ static int qcom_cesta_block(struct qcom_pcie *pcie)
 	if (!list_empty(&child->children) || !list_is_singular(&child->devices))
 		goto out;
 
+	if (pcie->bw_ep && list_first_entry(&child->devices, struct pci_dev, bus_list) !=
+	    pcie->bw_ep)
+		goto out;
+
 	raw_spin_lock_irqsave(&pci_lock, flags);
 	if (root->ops == pp->bridge->ops && child->ops == pp->bridge->child_ops) {
 		cesta->child = child;
@@ -638,6 +643,31 @@ int qcom_cesta_check_retained(struct qcom_pcie *pcie, u16 speed)
 	return qcom_cesta_confirm(pcie);
 }
 
+/* Config is fenced. Use only the powered Root Port and the successful poll. */
+static int qcom_cesta_check_limit(struct qcom_pcie *pcie, u16 status)
+{
+	struct qcom_cesta *cesta = pcie->cesta;
+	u16 speed = FIELD_GET(PCI_EXP_LNKSTA_CLS, status);
+	u16 width = FIELD_GET(PCI_EXP_LNKSTA_NLW, status);
+	u16 ctl;
+
+	if (!pcie->bw_ep || cesta->perf != CRM_PERF_GEN(2) ||
+	    !(status & PCI_EXP_LNKSTA_DLLLA) || (status & PCI_EXP_LNKSTA_LT) ||
+	    !speed || speed > 2 || !width || width > 2 || qcom_cesta_confirm(pcie))
+		return -EIO;
+	ctl = readw(pcie->pci->dbi_base + cesta->lnksta - PCI_EXP_LNKSTA + PCI_EXP_LNKCTL2);
+	return FIELD_GET(PCI_EXP_LNKCTL2_TLS, ctl) == speed ? 0 : -EIO;
+}
+
+static int qcom_cesta_wait_limited(struct qcom_pcie *pcie)
+{
+	u16 status;
+	int ret;
+
+	ret = qcom_cesta_wait_link(pcie, &status);
+	return ret ?: qcom_cesta_check_limit(pcie, status);
+}
+
 /* Restore only the resources that entry attempted to release. */
 static int qcom_cesta_reclaim(struct qcom_pcie *pcie, bool abort)
 {
@@ -709,7 +739,14 @@ static int qcom_cesta_reclaim(struct qcom_pcie *pcie, bool abort)
 	ret = qcom_cesta_wait_link(pcie, &status);
 	if (ret)
 		goto fail;
-	ret = qcom_pcie_vote_from_status(pcie, status);
+	if (pcie->bw_ep) {
+		ret = qcom_cesta_check_limit(pcie, status);
+		if (ret)
+			goto fail;
+		ret = qcom_pcie_cover_retained(pcie);
+	} else {
+		ret = qcom_pcie_vote_from_status(pcie, status);
+	}
 	if (ret)
 		goto fail;
 	ret = qcom_cesta_unblock(pcie);
@@ -729,7 +766,10 @@ static int qcom_cesta_suspend(struct qcom_pcie *pcie)
 	enum crm_stage stage;
 	int ret, err;
 
-	ret = qcom_cesta_wait_link(pcie, NULL);
+	if (pcie->bw_ep)
+		ret = qcom_cesta_wait_limited(pcie);
+	else
+		ret = qcom_cesta_wait_link(pcie, NULL);
 	if (ret)
 		goto fail;
 	ret = qcom_cesta_notify(pcie, PHY_PCIE_CESTA_PREPARE);
@@ -874,6 +914,8 @@ int qcom_cesta_suspend_noirq(struct qcom_pcie *pcie)
 	}
 
 	pci_walk_bus(pcie->pci->pp.bridge->bus, qcom_pcie_ep_scan_one, &scan);
+	if (pcie->bw_lost || (pcie->bw_ep && !scan.kept))
+		return -EBUSY;
 	if (!scan.kept) {
 		if (!qcom_cesta_started(cesta))
 			return 1;
@@ -885,6 +927,8 @@ int qcom_cesta_suspend_noirq(struct qcom_pcie *pcie)
 	}
 	if (!qcom_cesta_started(cesta) || scan.dropped ||
 	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
+		return -EBUSY;
+	if (pcie->pci->max_link_speed > 2 && !pcie->bw_ep)
 		return -EBUSY;
 	if (cesta->perf != CRM_PERF_GEN(2))
 		return -EOPNOTSUPP;
@@ -899,6 +943,11 @@ int qcom_cesta_suspend_noirq(struct qcom_pcie *pcie)
 	ret = qcom_cesta_link(pcie);
 	if (ret <= 0)
 		return qcom_cesta_fail(pcie, ret ?: -ENOLINK);
+	if (pcie->bw_ep) {
+		ret = qcom_cesta_wait_limited(pcie);
+		if (ret)
+			return qcom_cesta_fail(pcie, ret);
+	}
 	ret = qcom_cesta_begin(pcie);
 	if (ret)
 		return qcom_cesta_fail(pcie, ret);
