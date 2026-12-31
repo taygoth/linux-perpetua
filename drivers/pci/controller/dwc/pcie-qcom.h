@@ -8,6 +8,14 @@
 #include <linux/reset.h>
 #include <linux/types.h>
 
+struct pci_dev;
+struct dw_pcie_rp;
+
+int dw_pcie_setup_rc_gen2(struct dw_pcie_rp *pp);
+
+int qcom_pcie_off_ready(struct pci_dev *ep);
+bool qcom_pcie_off_access_ok(struct pci_dev *ep);
+
 struct qcom_pcie_resources_1_0_0 {
 	struct clk_bulk_data *clks;
 	int num_clks;
@@ -98,6 +106,7 @@ struct qcom_pcie {
 	bool wake_armed;
 	struct mutex reset_lock;
 	/* One retained link, serialized by reset_lock. */
+	struct pci_dev *off_ep;
 	struct pci_dev *bw_ep;
 	u64 bw_serial;
 	u16 bw_speed;
@@ -111,6 +120,10 @@ struct qcom_pcie {
 	struct qcom_cesta *cesta;
 };
 
+bool qcom_pcie_off_supported(struct qcom_pcie *pcie);
+int qcom_pcie_off_stop(struct qcom_pcie *pcie);
+int qcom_pcie_off_start(struct qcom_pcie *pcie);
+int qcom_pcie_off_irq(struct qcom_pcie *pcie);
 int qcom_pcie_set_max_opp(struct device *dev);
 int qcom_pcie_cover_retained(struct qcom_pcie *pcie);
 int qcom_pcie_vote_from_status(struct qcom_pcie *pcie, u16 status);

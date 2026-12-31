@@ -22,6 +22,8 @@
 
 #include "pcie-qcom-crm.h"
 
+#define CRM_PWR_IDX_STATUS	0x37c
+#define CRM_AGGR_PERF_OL	0x4
 #define CRM_CHN_BUSY		0x370
 #define CRM_CHN_UPDATE		0x374
 #define CRM_BANK_STRIDE		0x14
@@ -138,7 +140,7 @@ struct crm_hw *crm_hw_get(struct device *dev, struct device_node *np)
 		return ERR_PTR(-ENOMEM);
 
 	if (of_address_to_resource(np, 0, &res) ||
-	    resource_size(&res) < CRM_CHN_UPDATE + 4)
+	    resource_size(&res) < CRM_PWR_IDX_STATUS + 4)
 		return ERR_PTR(-EINVAL);
 	crm->base = devm_ioremap_resource(dev, &res);
 	if (IS_ERR(crm->base))
@@ -409,4 +411,63 @@ int crm_hw_transition(struct crm_hw *crm, enum crm_step step, u32 perf, u32 expe
 		return ret;
 
 	return crm_hw_check_d0(crm, result->target, perf);
+}
+
+/* Before withdrawing SW power the aggregate falls, but CURR stays at Gen2. */
+int crm_hw_off_accepted(struct crm_hw *crm, u32 bank)
+{
+	u32 idx, aggr, level;
+	int ret;
+
+	ret = crm_hw_check_vote(crm, bank, CRM_PERF_OFF);
+	if (ret)
+		return ret;
+	idx = readl(crm->base + CRM_PWR_IDX_STATUS);
+	aggr = readl(crm->status + CRM_AGGR_PERF_OL);
+	level = readl(crm->status + CRM_CURR_PERF_OL);
+	if (idx != 1 || aggr || level != 0x1b)
+		return -EIO;
+	return crm_hw_confirm_bank(crm, bank);
+}
+
+/* Only the always-on CRMC status window is accessible with RC0 down. */
+int crm_hw_off_status(struct crm_hw *crm, bool d0)
+{
+	u32 level, aggr, seq, want = d0 ? 0x1b : 0;
+
+	level = readl(crm->status + CRM_CURR_PERF_OL);
+	if (level == ~0U)
+		return -EIO;
+	aggr = readl(crm->status + CRM_AGGR_PERF_OL);
+	if (aggr == ~0U)
+		return -EIO;
+	seq = readl(crm->status + CRM_SEQ_STATUS);
+	if (level != want || aggr != want || seq != CRM_SEQ_KAANAPALI_BASE)
+		return -EIO;
+	return 0;
+}
+
+/* SW power confirmed. Revalidate OFF, then issue exactly one guarded D0. */
+int crm_hw_restart(struct crm_hw *crm, u32 bank)
+{
+	struct crm_result result;
+	int ret;
+
+	ret = crm_hw_check_vote(crm, bank, CRM_PERF_OFF);
+	if (!ret)
+		ret = crm_hw_wait_perf(crm, bank, CRM_PERF_OFF);
+	if (!ret)
+		ret = crm_hw_confirm_bank(crm, bank);
+	if (ret)
+		return ret;
+	if (readl(crm->status + CRM_CURR_PERF_OL))
+		return -EIO;
+	ret = crm_hw_off_status(crm, false);
+	if (ret)
+		return ret;
+	ret = crm_hw_transition(crm, CRM_EXIT_D0, CRM_PERF_GEN(2), bank, &result);
+	if (ret || result.stage != CRM_ACKED || result.target != 3 - bank)
+		return ret ?: -EIO;
+	ret = crm_hw_confirm_bank(crm, result.target);
+	return ret ?: crm_hw_off_status(crm, true);
 }

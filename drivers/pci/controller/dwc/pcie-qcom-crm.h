@@ -49,4 +49,8 @@ int crm_hw_check_d0(struct crm_hw *crm, u32 bank, u32 perf);
 int crm_hw_transition(struct crm_hw *crm, enum crm_step step, u32 perf, u32 expected,
 		      struct crm_result *result);
 
+int crm_hw_off_accepted(struct crm_hw *crm, u32 bank);
+int crm_hw_off_status(struct crm_hw *crm, bool d0);
+int crm_hw_restart(struct crm_hw *crm, u32 bank);
+
 #endif

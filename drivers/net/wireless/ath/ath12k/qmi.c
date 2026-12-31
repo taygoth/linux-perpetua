@@ -4102,6 +4102,20 @@ ath12k_qmi_driver_event_post(struct ath12k_qmi *qmi,
 
 	event->type = type;
 	event->data = data;
+	if (type == ATH12K_QMI_EVENT_FW_READY) {
+		/* Borrow the callback address only until the generation is pinned. */
+		const struct sockaddr_qrtr *src = data;
+		struct ath12k_base *ab = qmi->ab;
+
+		guard(spinlock_irqsave)(&ab->recovery_lock);
+		if (!qmi->server_live || src->sq_node != qmi->sq.sq_node ||
+		    src->sq_port != qmi->sq.sq_port) {
+			kfree(event);
+			return -ESTALE;
+		}
+		event->fw_generation = atomic_read(&ab->fw_generation);
+		event->data = NULL;
+	}
 
 	spin_lock(&qmi->event_lock);
 	list_add_tail(&event->list, &qmi->event_list);
@@ -4456,7 +4470,7 @@ static void ath12k_qmi_msg_fw_ready_cb(struct qmi_handle *qmi_hdl,
 	struct ath12k_base *ab = qmi->ab;
 
 	ath12k_dbg(ab, ATH12K_DBG_QMI, "qmi firmware ready\n");
-	ath12k_qmi_driver_event_post(qmi, ATH12K_QMI_EVENT_FW_READY, NULL);
+	ath12k_qmi_driver_event_post(qmi, ATH12K_QMI_EVENT_FW_READY, sq);
 }
 
 static const struct qmi_msg_handler ath12k_qmi_msg_handlers[] = {
@@ -4499,18 +4513,28 @@ static int ath12k_qmi_ops_new_server(struct qmi_handle *qmi_hdl,
 {
 	struct ath12k_qmi *qmi = container_of(qmi_hdl, struct ath12k_qmi, handle);
 	struct ath12k_base *ab = qmi->ab;
-	struct sockaddr_qrtr *sq = &qmi->sq;
+	struct sockaddr_qrtr server = {};
 	int ret;
 
-	sq->sq_family = AF_QIPCRTR;
-	sq->sq_node = service->node;
-	sq->sq_port = service->port;
+	server.sq_family = AF_QIPCRTR;
+	server.sq_node = service->node;
+	server.sq_port = service->port;
 
-	ret = kernel_connect(qmi_hdl->sock, (struct sockaddr_unsized *)sq,
-			     sizeof(*sq), 0);
+	ret = kernel_connect(qmi_hdl->sock, (struct sockaddr_unsized *)&server,
+			     sizeof(server), 0);
 	if (ret) {
 		ath12k_warn(ab, "qmi failed to connect to remote service %d\n", ret);
 		return ret;
+	}
+
+	{
+		guard(spinlock_irqsave)(&ab->recovery_lock);
+		/* DEL may have preceded reset admission. Give each connection
+		 * a fresh generation even when QRTR reuses its address.
+		 */
+		atomic_inc(&ab->fw_generation);
+		qmi->sq = server;
+		qmi->server_live = true;
 	}
 
 	ath12k_dbg(ab, ATH12K_DBG_QMI, "qmi wifi fw qmi service connected\n");
@@ -4527,8 +4551,14 @@ static void ath12k_qmi_ops_del_server(struct qmi_handle *qmi_hdl,
 
 	ath12k_dbg(ab, ATH12K_DBG_QMI, "qmi wifi fw del server\n");
 
-	/* in-flight bring-ups must not complete against the replacement */
-	atomic_inc(&ab->fw_generation);
+	{
+		guard(spinlock_irqsave)(&ab->recovery_lock);
+		if (!qmi->server_live || service->node != qmi->sq.sq_node ||
+		    service->port != qmi->sq.sq_port)
+			return;
+		qmi->server_live = false;
+		atomic_inc(&ab->fw_generation);
+	}
 
 	ath12k_qmi_driver_event_post(qmi, ATH12K_QMI_EVENT_SERVER_EXIT, NULL);
 }
@@ -4591,21 +4621,30 @@ static void ath12k_qmi_driver_event_work(struct work_struct *work)
 			if (ret < 0)
 				set_bit(ATH12K_FLAG_QMI_FAIL, &ab->dev_flags);
 			break;
-		case ATH12K_QMI_EVENT_FW_READY:
-			clear_bit(ATH12K_FLAG_QMI_FAIL, &ab->dev_flags);
-			if (test_bit(ATH12K_FLAG_QMI_FW_READY_COMPLETE, &ab->dev_flags)) {
-				ath12k_core_queue_restart(ab);
+		case ATH12K_QMI_EVENT_FW_READY: {
+			bool restart;
+
+			{
+				guard(spinlock_irqsave)(&ab->recovery_lock);
+				if (event->fw_generation != atomic_read(&ab->fw_generation))
+					break;
+				clear_bit(ATH12K_FLAG_QMI_FAIL, &ab->dev_flags);
+				restart = test_bit(ATH12K_FLAG_QMI_FW_READY_COMPLETE,
+						   &ab->dev_flags);
+				if (!restart)
+					clear_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags);
+			}
+			if (restart) {
+				ath12k_core_queue_restart_gen(ab, event->fw_generation);
 				break;
 			}
 
-			clear_bit(ATH12K_FLAG_CRASH_FLUSH,
-				  &ab->dev_flags);
-			ret = ath12k_core_qmi_firmware_ready(ab);
-			if (!ret)
-				set_bit(ATH12K_FLAG_QMI_FW_READY_COMPLETE,
-					&ab->dev_flags);
-
+			ret = ath12k_core_qmi_firmware_ready_gen(ab, event->fw_generation);
+			guard(spinlock_irqsave)(&ab->recovery_lock);
+			if (!ret && event->fw_generation == atomic_read(&ab->fw_generation))
+				set_bit(ATH12K_FLAG_QMI_FW_READY_COMPLETE, &ab->dev_flags);
 			break;
+		}
 		case ATH12K_QMI_EVENT_HOST_CAP:
 			ret = ath12k_qmi_event_host_cap(qmi);
 			if (ret < 0)

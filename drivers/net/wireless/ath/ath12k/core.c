@@ -1587,11 +1587,16 @@ static void ath12k_core_trigger_partner(struct ath12k_base *ab)
 
 int ath12k_core_qmi_firmware_ready(struct ath12k_base *ab)
 {
-	struct ath12k_hw_group *ag = ath12k_ab_to_ag(ab);
-	int ret, i, gen;
+	return ath12k_core_qmi_firmware_ready_gen(ab, atomic_read(&ab->fw_generation));
+}
 
-	/* firmware instance this bring-up belongs to */
-	gen = atomic_read(&ab->fw_generation);
+int ath12k_core_qmi_firmware_ready_gen(struct ath12k_base *ab, int gen)
+{
+	struct ath12k_hw_group *ag = ath12k_ab_to_ag(ab);
+	int ret, i;
+
+	if (gen != atomic_read(&ab->fw_generation))
+		return -ESTALE;
 
 	if (!ab->hal.srng_config) {
 		ath12k_err(ab, "hal is not initialised, refusing firmware bring-up\n");
@@ -1697,9 +1702,15 @@ static int ath12k_core_reconfigure_on_crash(struct ath12k_base *ab)
 	if (ret)
 		return ret;
 
-	clear_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags);
+	{
+		guard(spinlock_irqsave)(&ab->recovery_lock);
+		if (ab->reset_deferred ||
+		    ab->active_generation != atomic_read(&ab->fw_generation))
+			return -ESTALE;
+		clear_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags);
+	}
 
-	ret = ath12k_core_qmi_firmware_ready(ab);
+	ret = ath12k_core_qmi_firmware_ready_gen(ab, ab->active_generation);
 	if (ret) {
 		/* Keep the HAL: the next FW_READY retries through ath12k_ce_init_pipes(),
 		 * which needs it.
@@ -1709,6 +1720,10 @@ static int ath12k_core_reconfigure_on_crash(struct ath12k_base *ab)
 		return ret;
 	}
 
+	guard(spinlock_irqsave)(&ab->recovery_lock);
+	if (ab->reset_deferred || ab->restart_deferred ||
+	    ab->active_generation != atomic_read(&ab->fw_generation))
+		return -ESTALE;
 	clear_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags);
 
 	return 0;
@@ -1983,31 +1998,46 @@ bool ath12k_core_park_recovery(struct ath12k_base *ab)
 	return true;
 }
 
-void ath12k_core_unpark_recovery(struct ath12k_base *ab)
+static void ath12k_core_kick_recovery(struct ath12k_base *ab)
 {
-	guard(spinlock_irqsave)(&ab->recovery_lock);
-	ab->recovery_parked = false;
-	if (test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags))
+	lockdep_assert_held(&ab->recovery_lock);
+
+	if (ab->recovery_active || ab->recovery_parked ||
+	    test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags))
 		return;
-	/* A reset supersedes a late FW_READY from the previous transport. */
+
+	/* Keep each request pending until a worker claims it under this lock. */
 	if (ab->reset_deferred)
 		queue_work(ab->workqueue_aux, &ab->reset_work);
 	else if (ab->restart_deferred)
 		queue_work(ab->workqueue, &ab->restart_work);
-	ab->reset_deferred = false;
-	ab->restart_deferred = false;
+}
+
+void ath12k_core_unpark_recovery(struct ath12k_base *ab)
+{
+	guard(spinlock_irqsave)(&ab->recovery_lock);
+	ab->recovery_parked = false;
+	ath12k_core_kick_recovery(ab);
+}
+
+void ath12k_core_queue_restart_gen(struct ath12k_base *ab, int gen)
+{
+	guard(spinlock_irqsave)(&ab->recovery_lock);
+	if (test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags) ||
+	    gen != atomic_read(&ab->fw_generation) || ab->reset_deferred ||
+	    (ab->reset_blocked && gen == ab->reset_generation) ||
+	    (ab->recovery_active && gen == ab->active_generation))
+		return;
+
+	set_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags);
+	ab->restart_generation = gen;
+	ab->restart_deferred = true;
+	ath12k_core_kick_recovery(ab);
 }
 
 void ath12k_core_queue_restart(struct ath12k_base *ab)
 {
-	guard(spinlock_irqsave)(&ab->recovery_lock);
-	if (test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags))
-		return;
-	set_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags);
-	if (ab->recovery_parked)
-		ab->restart_deferred = true;
-	else
-		queue_work(ab->workqueue, &ab->restart_work);
+	ath12k_core_queue_restart_gen(ab, atomic_read(&ab->fw_generation));
 }
 
 /* Reset a firmware that crashed or no longer answers, and restart mac80211 */
@@ -2017,13 +2047,15 @@ void ath12k_core_queue_reset(struct ath12k_base *ab)
 	if (test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags))
 		return;
 
+	if (ab->reset_active && ab->active_generation == atomic_read(&ab->fw_generation))
+		return;
+
 	WRITE_ONCE(ab->reset_queued, jiffies);
 	set_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags);
 	set_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags);
-	if (ab->recovery_parked)
-		ab->reset_deferred = true;
-	else
-		queue_work(ab->workqueue_aux, &ab->reset_work);
+	ab->restart_deferred = false;
+	ab->reset_deferred = true;
+	ath12k_core_kick_recovery(ab);
 }
 
 /*
@@ -2040,8 +2072,7 @@ bool ath12k_core_reset_pending(struct ath12k_base *ab)
 static void ath12k_core_do_reset(struct ath12k_base *ab)
 {
 	struct ath12k_hw_group *ag = ab->ag;
-	int reset_count, fail_cont_count, i;
-	long time_left;
+	int fail_cont_count, i;
 
 	/* The new MHI devices are probed only after the system resume */
 	if (READ_ONCE(ab->resuming))
@@ -2064,27 +2095,12 @@ static void ath12k_core_do_reset(struct ath12k_base *ab)
 	    time_before(jiffies, ab->reset_fail_timeout))
 		return;
 
-	reset_count = atomic_inc_return(&ab->reset_count);
-
-	if (reset_count > 1) {
-		/* Sometimes it happened another reset worker before the previous one
-		 * completed, then the second reset worker will destroy the previous one,
-		 * thus below is to avoid that.
-		 */
-		ath12k_warn(ab, "already resetting count %d\n", reset_count);
-
-		reinit_completion(&ab->reset_complete);
-		time_left = wait_for_completion_timeout(&ab->reset_complete,
-							ATH12K_RESET_TIMEOUT_HZ);
-		if (time_left) {
-			ath12k_dbg(ab, ATH12K_DBG_BOOT, "to skip reset\n");
-			atomic_dec(&ab->reset_count);
-			return;
-		}
-
+	/* FW_READY needs this executor. A new crash replaces the outstanding
+	 * attempt, rather than waiting here for its restart to run.
+	 */
+	if (atomic_xchg(&ab->reset_count, 1)) {
 		ab->reset_fail_timeout = jiffies + ATH12K_RESET_FAIL_TIMEOUT_HZ;
-		/* Record the continuous recovery fail count when recovery failed*/
-		fail_cont_count = atomic_inc_return(&ab->fail_cont_count);
+		atomic_inc(&ab->fail_cont_count);
 	}
 
 	ath12k_dbg(ab, ATH12K_DBG_BOOT, "reset starting\n");
@@ -2138,16 +2154,28 @@ static void ath12k_core_recovery_work(struct ath12k_base *ab, bool reset)
 {
 	{
 		guard(spinlock_irqsave)(&ab->recovery_lock);
-		if (test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags))
+		if (test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags) ||
+		    ab->recovery_parked || ab->recovery_active)
 			return;
-		if (ab->recovery_parked) {
-			if (reset)
-				ab->reset_deferred = true;
-			else
-				ab->restart_deferred = true;
-			return;
+
+		if (reset) {
+			if (!ab->reset_deferred)
+				return;
+			ab->reset_deferred = false;
+			ab->reset_generation = atomic_read(&ab->fw_generation);
+			ab->reset_blocked = true;
+			ab->active_generation = ab->reset_generation;
+		} else {
+			if (ab->reset_deferred || !ab->restart_deferred)
+				return;
+			ab->restart_deferred = false;
+			if (ab->restart_generation != atomic_read(&ab->fw_generation))
+				return;
+			ab->active_generation = ab->restart_generation;
+			ab->reset_blocked = false;
 		}
-		ab->recovery_active++;
+		ab->reset_active = reset;
+		ab->recovery_active = true;
 	}
 
 	if (reset)
@@ -2156,7 +2184,9 @@ static void ath12k_core_recovery_work(struct ath12k_base *ab, bool reset)
 		ath12k_core_do_restart(ab);
 
 	guard(spinlock_irqsave)(&ab->recovery_lock);
-	ab->recovery_active--;
+	ab->recovery_active = false;
+	ab->reset_active = false;
+	ath12k_core_kick_recovery(ab);
 }
 
 static void ath12k_core_reset(struct work_struct *work)

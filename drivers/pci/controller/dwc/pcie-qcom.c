@@ -36,6 +36,7 @@
 #include <linux/reset.h>
 #include <linux/rpmsg.h>
 #include <linux/slab.h>
+#include <linux/suspend.h>
 #include <linux/types.h>
 #include <linux/units.h>
 
@@ -1449,7 +1450,9 @@ static int qcom_pcie_phy_power_on(struct qcom_pcie *pcie)
 
 		ret = phy_power_on(port->phy);
 		if (ret) {
-			qcom_pcie_phy_power_off(pcie);
+			/* The one restart PHY has not acquired a power reference. */
+			if (!pcie->off_ep)
+				qcom_pcie_phy_power_off(pcie);
 			return ret;
 		}
 	}
@@ -1974,7 +1977,7 @@ static int qcom_pcie_reset_root_port(struct pci_host_bridge *bridge,
 
 	if (pcie->reset_unpowered)
 		return -EIO;
-	if (pcie->pm_transition || pci->suspended || pcie->drv_active)
+	if (pcie->off_ep || pcie->pm_transition || pci->suspended || pcie->drv_active)
 		return -EBUSY;
 
 	/* Recovery owns the link. A previous PM owner cannot restore it. */
@@ -3228,6 +3231,241 @@ static int qcom_pcie_change_link_speed(struct pci_dev *port, struct pci_dev *ep,
 	return ret;
 }
 
+#if IS_ENABLED(CONFIG_PCIE_QCOM_CESTA)
+/* After PME, accept L2 or the validated all-L0/L0s timeout only. */
+static u32 qcom_off_sample(struct dw_pcie *pci, bool *active)
+{
+	u32 state = dw_pcie_get_ltssm(pci);
+
+	if (state != DW_PCIE_LTSSM_L0 && state != DW_PCIE_LTSSM_L0S)
+		*active = false;
+	return state;
+}
+
+static int qcom_off_wait_l2(struct dw_pcie *pci)
+{
+	bool active = true;
+	u32 val;
+	int ret;
+
+	ret = read_poll_timeout(qcom_off_sample, val,
+				val == 0x3f || val == DW_PCIE_LTSSM_L2_IDLE ||
+				val <= DW_PCIE_LTSSM_DETECT_WAIT,
+				PCIE_PME_TO_L2_TIMEOUT_US / 10,
+				PCIE_PME_TO_L2_TIMEOUT_US, false, pci, &active);
+	if (ret == -ETIMEDOUT && active)
+		return 0;
+	return ret ?: (val == DW_PCIE_LTSSM_L2_IDLE ? 0 : -EIO);
+}
+
+static struct gpio_desc *qcom_off_perst(struct qcom_pcie *pcie)
+{
+	struct qcom_pcie_port *port;
+
+	if (!list_is_singular(&pcie->ports))
+		return NULL;
+	port = list_first_entry(&pcie->ports, struct qcom_pcie_port, list);
+	if (!port->phy || !list_is_singular(&port->perst))
+		return NULL;
+	return list_first_entry(&port->perst, struct qcom_pcie_perst, list)->desc;
+}
+
+static int qcom_off_reset(struct qcom_pcie *pcie, bool assert)
+{
+	struct gpio_desc *reset = qcom_off_perst(pcie);
+	int ret;
+
+	if (!reset)
+		return -ENODEV;
+	if (!assert)
+		msleep(PCIE_T_PVPERL_MS);
+	ret = gpiod_set_value_cansleep(reset, assert);
+	if (!ret)
+		usleep_range(PERST_DELAY_US, PERST_DELAY_US + 500);
+	return ret;
+}
+
+bool qcom_pcie_off_supported(struct qcom_pcie *pcie)
+{
+	struct dw_pcie *pci = pcie->pci;
+
+	return pcie->cfg == &cfg_kaanapali && pcie->global_irq > 0 &&
+	       pci->max_link_speed == 3 && pci->num_lanes == 2 &&
+	       pci->pp.ops == &qcom_pcie_dw_ops && !pci->pp.skip_l23_ready &&
+	       !pci->pp.skip_pwrctrl_off && !IS_ENABLED(CONFIG_PCIE_DW_DEBUGFS) &&
+	       !IS_ENABLED(CONFIG_PCI_LOCKLESS_CONFIG) && !pci->pp.use_imsi_rx &&
+	       !pci->pp.ecam_enabled && qcom_off_perst(pcie);
+}
+
+/* No normal deinit: it reads PARF and releases the PHY before the OFF vote. */
+int qcom_pcie_off_stop(struct qcom_pcie *pcie)
+{
+	struct dw_pcie *pci = pcie->pci;
+	int ret;
+
+	pci->pp.ops->pme_turn_off(&pci->pp);
+	ret = qcom_off_wait_l2(pci);
+	if (ret)
+		return ret;
+	udelay(1);
+	dw_pcie_stop_link(pci);
+	ret = dev_pm_genpd_check_hwmode_on(pci->dev, false);
+	if (!ret)
+		ret = qcom_cesta_check_speed(pcie);
+	if (ret)
+		return ret;
+	pcie->speed_ready = false;
+	ret = qcom_off_reset(pcie, true);
+	if (ret)
+		return ret;
+	pci_pwrctrl_power_off_devices(pci->dev);
+	return 0;
+}
+
+/* Only used on warm restart, with a verified Gen2 D0 map and SW power. */
+static int qcom_off_upconfig(struct dw_pcie *pci, bool setup)
+{
+	u32 val = dw_pcie_readl_dbi(pci, PORT_LANE_SKEW);
+
+	if (val == U32_MAX)
+		return -EIO;
+	if (setup && !(val & BIT(5))) {
+		dw_pcie_writel_dbi(pci, PORT_LANE_SKEW, val | BIT(5));
+		val = dw_pcie_readl_dbi(pci, PORT_LANE_SKEW);
+	}
+	return val != U32_MAX && (val & BIT(5)) ? 0 : -EIO;
+}
+
+/* Do not invoke DWC's deinit unwind or repeat the cold SM startup. */
+int qcom_pcie_off_start(struct qcom_pcie *pcie)
+{
+	struct dw_pcie *pci = pcie->pci;
+	int ret;
+
+	ret = qcom_off_reset(pcie, true);
+	if (ret)
+		return ret;
+	ret = pcie->cfg->ops->init(pcie);
+	if (ret)
+		return ret;
+	ret = qcom_pcie_phy_power_on(pcie);
+	if (ret)
+		return ret;
+	ret = pci_pwrctrl_power_on_devices(pci->dev);
+	if (ret)
+		return ret;
+	ret = pcie->cfg->ops->post_init(pcie);
+	if (ret)
+		return ret;
+	qcom_pcie_clear_aspm_l0s(pci);
+	dw_pcie_remove_capability(pci, PCI_CAP_ID_MSIX);
+	dw_pcie_remove_ext_capability(pci, PCI_EXT_CAP_ID_DPC);
+	qcom_pcie_configure_ports(pcie);
+	ret = qcom_off_upconfig(pci, true);
+	if (!ret)
+		ret = qcom_off_reset(pcie, false);
+	if (!ret)
+		ret = pcie->cfg->ops->config_sid(pcie);
+	if (!ret)
+		ret = dw_pcie_setup_rc_gen2(&pci->pp);
+	if (!ret)
+		ret = qcom_off_upconfig(pci, false);
+	if (!ret)
+		ret = dw_pcie_start_link(pci);
+	if (!ret)
+		ret = dw_pcie_wait_for_link(pci);
+	if (ret)
+		return ret;
+	ret = dev_pm_genpd_check_hwmode_on(pci->dev, false);
+	if (ret || !dw_pcie_link_up(pci))
+		return ret ?: -ENOLINK;
+	return qcom_off_upconfig(pci, false);
+}
+
+int qcom_pcie_off_irq(struct qcom_pcie *pcie)
+{
+	u32 mask = PARF_INT_ALL_LINK_DOWN | PARF_INT_MSI_DEV_0_7;
+	u32 val;
+
+	writel(mask, pcie->parf + PARF_INT_ALL_MASK);
+	val = readl(pcie->parf + PARF_INT_ALL_MASK);
+	return val != U32_MAX && (val & mask) == mask ? 0 : -EIO;
+}
+
+#endif
+
+/* Only the bound, direct endpoint may authorize this suspend attempt. */
+static struct qcom_pcie *qcom_pcie_off_host(struct pci_dev *ep)
+{
+	struct pci_host_bridge *bridge;
+	struct qcom_pcie *pcie;
+
+	if (!ep || !ep->dev.driver || pci_is_bridge(ep) || pci_domain_nr(ep->bus))
+		return NULL;
+	bridge = pci_find_host_bridge(ep->bus);
+	if (!bridge || bridge->change_link_speed != qcom_pcie_change_link_speed ||
+	    ep->bus->parent != bridge->bus)
+		return NULL;
+	pcie = dev_get_drvdata(bridge->dev.parent);
+	if (!pcie || !pcie->cesta || pcie->cfg != &cfg_kaanapali)
+		return NULL;
+	return pcie;
+}
+
+/* Call last in endpoint suspend, after fencing all transport access. */
+int qcom_pcie_off_ready(struct pci_dev *ep)
+{
+	struct qcom_pcie *pcie = qcom_pcie_off_host(ep);
+
+	if (!pcie || pm_suspend_target_state != PM_SUSPEND_TO_IDLE ||
+	    !ep->dev.power.is_prepared || !pcie->pci->dev->power.is_prepared ||
+	    device_may_wakeup(&ep->dev))
+		return -EOPNOTSUPP;
+
+	guard(mutex)(&pcie->reset_lock);
+	if (pcie->off_ep || pcie->speed_suspended || pcie->pm_transition ||
+	    pcie->bw_ep || pcie->bw_lost || !pcie->speed_ready ||
+	    pcie->reset_failed || pcie->reset_unpowered || pcie->pci->suspended ||
+	    !qcom_cesta_keeps_link(pcie->cesta) || !qcom_cesta_speed_available(pcie->cesta))
+		return -EBUSY;
+	pcie->off_ep = pci_dev_get(ep);
+	pcie->speed_suspended = true;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_pcie_off_ready);
+
+/* Parent errors do not prevent child resume. Check even on PM abort. */
+bool qcom_pcie_off_access_ok(struct pci_dev *ep)
+{
+	struct qcom_pcie *pcie = qcom_pcie_off_host(ep);
+
+	if (!pcie)
+		return false;
+	guard(mutex)(&pcie->reset_lock);
+	return (!ep->dev.power.is_prepared || ep->dev.power.is_suspended) &&
+	       pcie->off_ep == ep && !pcie->pm_transition && !pcie->pci->suspended &&
+	       pcie->speed_ready && !pcie->reset_failed && !pcie->reset_unpowered &&
+	       qcom_cesta_keeps_link(pcie->cesta) && qcom_cesta_speed_available(pcie->cesta);
+}
+EXPORT_SYMBOL_GPL(qcom_pcie_off_access_ok);
+
+/* Also runs if PM aborts before the host's suspend callback. */
+static void qcom_pcie_off_complete(struct device *dev)
+{
+	struct qcom_pcie *pcie = dev_get_drvdata(dev);
+	struct pci_dev *ep = NULL;
+
+	if (!pcie || !pcie->cesta)
+		return;
+	scoped_guard(mutex, &pcie->reset_lock) {
+		ep = pcie->off_ep;
+		pcie->off_ep = NULL;
+		if (ep)
+			pcie->speed_suspended = false;
+	}
+	pci_dev_put(ep);
+}
+
 static int qcom_pcie_suspend(struct device *dev)
 {
 	struct qcom_pcie *pcie = dev_get_drvdata(dev);
@@ -3496,6 +3734,7 @@ DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_QCOM, 0x1000, qcom_fixup_class);
 DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_QCOM, 0x1001, qcom_fixup_class);
 
 static const struct dev_pm_ops qcom_pcie_pm_ops = {
+	.complete = pm_sleep_ptr(qcom_pcie_off_complete),
 	SYSTEM_SLEEP_PM_OPS(qcom_pcie_suspend, qcom_pcie_resume)
 	NOIRQ_SYSTEM_SLEEP_PM_OPS(qcom_pcie_suspend_noirq, qcom_pcie_resume_noirq)
 };

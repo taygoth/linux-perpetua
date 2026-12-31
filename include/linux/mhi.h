@@ -328,6 +328,12 @@ struct mhi_bw_state {
 	bool pending;
 	bool ready;
 	bool paused;
+	/* Retained transport gate, independent of BW negotiation and pause. */
+	unsigned int tx_users;
+	bool tx_closed;
+	bool irqs_closed;
+	bool ctrl_open;
+	bool intvec_pending;
 };
 
 /**
@@ -382,6 +388,7 @@ struct mhi_bw_state {
  * @M3: Counter to track number of device MHI state changes
  * @transition_list: List of MHI state transitions
  * @transition_lock: Lock for protecting MHI state transition list
+ * @st_running: State worker owns a detached transition batch
  * @wlock: Lock for protecting device wakeup
  * @mhi_link_info: Device bandwidth info
  * @st_worker: State transition worker
@@ -464,6 +471,7 @@ struct mhi_controller {
 	u32 M0, M2, M3;
 	struct list_head transition_list;
 	spinlock_t transition_lock;
+	bool st_running;
 	spinlock_t wlock;
 	struct mhi_link_info mhi_link_info;
 	struct work_struct st_worker;
@@ -747,9 +755,12 @@ int mhi_pm_fast_suspend(struct mhi_controller *mhi_cntrl);
 int mhi_pm_fast_resume(struct mhi_controller *mhi_cntrl);
 
 /*
- * For a paused controller without LPM notification clients. Serialize
+ * For a paused controller with host-managed rings, no LPM notification
+ * clients and RX recycling only from MHI tasklets. Serialize
  * against restart, teardown and queue reopening. Restore PCI before
  * resume; reopen bandwidth only after successful firmware cleanup.
+ * Successful suspend holds TX and MHI IRQ work until resume. Retryable
+ * suspend vetoes reopen both. Recovery must own a failed resume.
  * On suspend, -EBUSY permits a new M2 wait and -EAGAIN requires draining
  * the queue. -ENOTRECOVERABLE forbids ordinary unwind: the host may
  * already have committed M3_FAST. Resume failure never authorizes I/O.

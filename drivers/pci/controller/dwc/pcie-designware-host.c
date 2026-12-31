@@ -23,6 +23,9 @@
 #include "../pci-host-common.h"
 #include "../../pci.h"
 #include "pcie-designware.h"
+#if IS_ENABLED(CONFIG_PCIE_QCOM_CESTA)
+#include "pcie-qcom.h"
+#endif
 
 static struct pci_ops dw_pcie_ops;
 static struct pci_ops dw_pcie_ecam_ops;
@@ -1120,7 +1123,28 @@ static void dw_pcie_config_presets(struct dw_pcie_rp *pp)
 		dw_pcie_program_presets(pp, PCIE_SPEED_64_0GT);
 }
 
-int dw_pcie_setup_rc(struct dw_pcie_rp *pp)
+/* Warm restart can have a lower training budget than the advertised cap. */
+static int dw_pcie_restart_gen2(struct dw_pcie *pci)
+{
+	u8 pos = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
+	u16 ctl;
+	u32 cap;
+
+	if (!pos)
+		return -ENODEV;
+	cap = dw_pcie_readl_dbi(pci, pos + PCI_EXP_LNKCAP);
+	if (cap == U32_MAX || FIELD_GET(PCI_EXP_LNKCAP_SLS, cap) != 3)
+		return -EIO;
+	ctl = dw_pcie_readw_dbi(pci, pos + PCI_EXP_LNKCTL2);
+	if (ctl == 0xffff)
+		return -EIO;
+	ctl = (ctl & ~PCI_EXP_LNKCTL2_TLS) | PCI_EXP_LNKCTL2_TLS_5_0GT;
+	dw_pcie_writew_dbi(pci, pos + PCI_EXP_LNKCTL2, ctl);
+	ctl = dw_pcie_readw_dbi(pci, pos + PCI_EXP_LNKCTL2);
+	return FIELD_GET(PCI_EXP_LNKCTL2_TLS, ctl) == 2 ? 0 : -EIO;
+}
+
+static int __dw_pcie_setup_rc(struct dw_pcie_rp *pp, bool gen2_restart)
 {
 	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
 	u32 val;
@@ -1169,8 +1193,11 @@ int dw_pcie_setup_rc(struct dw_pcie_rp *pp)
 	 */
 	if (pp->bridge->child_ops == &dw_child_pcie_ops || pp->ecam_enabled) {
 		ret = dw_pcie_iatu_setup(pp);
-		if (ret)
+		if (ret) {
+			if (gen2_restart)
+				dw_pcie_dbi_ro_wr_dis(pci);
 			return ret;
+		}
 	}
 
 	dw_pcie_writel_dbi(pci, PCI_BASE_ADDRESS_0, 0);
@@ -1179,6 +1206,13 @@ int dw_pcie_setup_rc(struct dw_pcie_rp *pp)
 	dw_pcie_writew_dbi(pci, PCI_CLASS_DEVICE, PCI_CLASS_BRIDGE_PCI);
 
 	val = dw_pcie_readl_dbi(pci, LINK_WIDTH_SPEED_CTRL);
+	if (gen2_restart) {
+		ret = val == U32_MAX ? -EIO : dw_pcie_restart_gen2(pci);
+		if (ret) {
+			dw_pcie_dbi_ro_wr_dis(pci);
+			return ret;
+		}
+	}
 	val |= SPEED_CHANGE;
 	dw_pcie_writel_dbi(pci, LINK_WIDTH_SPEED_CTRL, val);
 
@@ -1197,7 +1231,19 @@ int dw_pcie_setup_rc(struct dw_pcie_rp *pp)
 
 	return 0;
 }
+
+int dw_pcie_setup_rc(struct dw_pcie_rp *pp)
+{
+	return __dw_pcie_setup_rc(pp, false);
+}
 EXPORT_SYMBOL_GPL(dw_pcie_setup_rc);
+
+#if IS_ENABLED(CONFIG_PCIE_QCOM_CESTA)
+int dw_pcie_setup_rc_gen2(struct dw_pcie_rp *pp)
+{
+	return __dw_pcie_setup_rc(pp, true);
+}
+#endif
 
 static int dw_pcie_pme_turn_off(struct dw_pcie *pci)
 {

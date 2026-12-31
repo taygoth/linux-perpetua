@@ -439,9 +439,25 @@ void mhi_create_devices(struct mhi_controller *mhi_cntrl)
 	}
 }
 
-irqreturn_t mhi_irq_handler(int irq_number, void *dev)
+/* Gate only MHI actions, never disable a shared vector or the PCI wake MSI. */
+static bool mhi_irq_blocked(struct mhi_controller *c, struct mhi_event *event)
 {
-	struct mhi_event *mhi_event = dev;
+	unsigned long flags;
+	bool blocked;
+
+	spin_lock_irqsave(&c->bw.lock, flags);
+	blocked = c->bw.irqs_closed && !(c->bw.ctrl_open && event == c->mhi_event);
+	if (blocked && !event)
+		c->bw.intvec_pending = true;
+	spin_unlock_irqrestore(&c->bw.lock, flags);
+	if (blocked)
+		pm_wakeup_event(&c->mhi_dev->dev, 0);
+	return blocked;
+}
+
+/* Software rescans from retained PM already hold bw.lock. */
+irqreturn_t mhi_handle_event(struct mhi_event *mhi_event)
+{
 	struct mhi_controller *mhi_cntrl = mhi_event->mhi_cntrl;
 	struct mhi_event_ctxt *er_ctxt;
 	struct mhi_ring *ev_ring = &mhi_event->ring;
@@ -491,6 +507,15 @@ irqreturn_t mhi_irq_handler(int irq_number, void *dev)
 	}
 
 	return IRQ_HANDLED;
+}
+
+irqreturn_t mhi_irq_handler(int irq_number, void *dev)
+{
+	struct mhi_event *event = dev;
+
+	if (mhi_irq_blocked(event->mhi_cntrl, event))
+		return IRQ_HANDLED;
+	return mhi_handle_event(event);
 }
 
 irqreturn_t mhi_intvec_threaded_handler(int irq_number, void *priv)
@@ -556,6 +581,9 @@ exit_intvec:
 irqreturn_t mhi_intvec_handler(int irq_number, void *dev)
 {
 	struct mhi_controller *mhi_cntrl = dev;
+
+	if (mhi_irq_blocked(mhi_cntrl, NULL))
+		return IRQ_HANDLED;
 
 	/* Wake up events waiting for state change */
 	wake_up_all(&mhi_cntrl->state_event);
@@ -647,9 +675,8 @@ void mhi_bw_stop(struct mhi_controller *mhi_cntrl)
 EXPORT_SYMBOL_GPL(mhi_bw_stop);
 
 /* Called with bw.lock held. A closed gate also protects freed contexts. */
-static int mhi_bw_ring_state(struct mhi_controller *c)
+static int mhi_event_pending(struct mhi_controller *c, struct mhi_event *event)
 {
-	struct mhi_event *event = c->bw.event;
 	struct mhi_event_ctxt *ctxt;
 	struct mhi_ring *ring;
 	dma_addr_t rp;
@@ -662,6 +689,27 @@ static int mhi_bw_ring_state(struct mhi_controller *c)
 	if (!is_valid_ring_ptr(ring, rp))
 		return -EIO;
 	return ring->rp != mhi_to_virtual(ring, rp);
+}
+
+static int mhi_bw_ring_state(struct mhi_controller *c)
+{
+	return mhi_event_pending(c, c->bw.event);
+}
+
+/* Called after draining host tasklets. BW has its own negotiated check. */
+int mhi_fast_rings_idle(struct mhi_controller *c)
+{
+	int pending;
+	u32 i;
+
+	for (i = 0; i < c->total_ev_rings; i++) {
+		if (c->mhi_event[i].data_type == MHI_ER_BW_SCALE)
+			continue;
+		pending = mhi_event_pending(c, &c->mhi_event[i]);
+		if (pending)
+			return pending < 0 ? pending : -EBUSY;
+	}
+	return 0;
 }
 
 static bool mhi_bw_has_event(struct mhi_controller *c)
@@ -1564,8 +1612,8 @@ static bool mhi_is_ring_full(struct mhi_controller *mhi_cntrl,
 	return (tmp == ring->rp);
 }
 
-static int mhi_queue(struct mhi_device *mhi_dev, struct mhi_buf_info *buf_info,
-		     enum dma_data_direction dir, enum mhi_flags mflags)
+static int __mhi_queue(struct mhi_device *mhi_dev, struct mhi_buf_info *buf_info,
+		       enum dma_data_direction dir, enum mhi_flags mflags)
 {
 	struct mhi_controller *mhi_cntrl = mhi_dev->mhi_cntrl;
 	struct mhi_chan *mhi_chan = (dir == DMA_TO_DEVICE) ? mhi_dev->ul_chan :
@@ -1607,6 +1655,36 @@ static int mhi_queue(struct mhi_device *mhi_dev, struct mhi_buf_info *buf_info,
 
 	read_unlock_irqrestore(&mhi_cntrl->pm_lock, flags);
 
+	return ret;
+}
+
+/* Account from before TRE generation through the last runtime/doorbell access.
+ * RX recycling instead drains with its event tasklet; never lose a posted buffer.
+ */
+static int mhi_queue(struct mhi_device *mhi_dev, struct mhi_buf_info *buf_info,
+		     enum dma_data_direction dir, enum mhi_flags mflags)
+{
+	struct mhi_bw_state *bw = &mhi_dev->mhi_cntrl->bw;
+	unsigned long flags;
+	int ret;
+
+	if (dir != DMA_TO_DEVICE)
+		return __mhi_queue(mhi_dev, buf_info, dir, mflags);
+
+	spin_lock_irqsave(&bw->lock, flags);
+	if (bw->tx_closed) {
+		spin_unlock_irqrestore(&bw->lock, flags);
+		return -EAGAIN;
+	}
+	bw->tx_users++;
+	spin_unlock_irqrestore(&bw->lock, flags);
+
+	ret = __mhi_queue(mhi_dev, buf_info, dir, mflags);
+
+	spin_lock_irqsave(&bw->lock, flags);
+	if (!--bw->tx_users && bw->tx_closed)
+		wake_up_all(&bw->wait);
+	spin_unlock_irqrestore(&bw->lock, flags);
 	return ret;
 }
 

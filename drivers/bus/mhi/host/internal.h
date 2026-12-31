@@ -326,6 +326,7 @@ int mhi_alloc_bhie_table(struct mhi_controller *mhi_cntrl,
 void mhi_free_bhie_table(struct mhi_controller *mhi_cntrl,
 			 struct image_info *image_info);
 
+int mhi_fast_rings_idle(struct mhi_controller *c);
 void mhi_bw_invalidate_locked(struct mhi_bw_state *bw);
 int mhi_bw_check_paused(struct mhi_controller *c, u64 epoch, bool entering);
 void mhi_bw_worker(struct work_struct *work);
@@ -411,6 +412,7 @@ int mhi_process_ctrl_ev_ring(struct mhi_controller *mhi_cntrl,
 void mhi_uevent_notify(struct mhi_controller *mhi_cntrl, enum mhi_ee_type ee);
 
 /* ISR handlers */
+irqreturn_t mhi_handle_event(struct mhi_event *mhi_event);
 irqreturn_t mhi_irq_handler(int irq_number, void *dev);
 irqreturn_t mhi_intvec_threaded_handler(int irq_number, void *dev);
 irqreturn_t mhi_intvec_handler(int irq_number, void *dev);

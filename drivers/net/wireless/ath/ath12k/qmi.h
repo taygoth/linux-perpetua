@@ -71,6 +71,7 @@ enum ath12k_qmi_event_type {
 };
 
 struct ath12k_qmi_driver_event {
+	int fw_generation;
 	struct list_head list;
 	enum ath12k_qmi_event_type type;
 	void *data;
@@ -138,6 +139,7 @@ struct ath12k_qmi {
 	struct ath12k_base *ab;
 	struct qmi_handle handle;
 	struct sockaddr_qrtr sq;
+	bool server_live; /* sq and server_live protected by recovery_lock */
 	struct work_struct event_work;
 	struct workqueue_struct *event_wq;
 	struct list_head event_list;

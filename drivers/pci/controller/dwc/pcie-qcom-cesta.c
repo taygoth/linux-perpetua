@@ -19,6 +19,7 @@
 #include <linux/slab.h>
 #include <linux/suspend.h>
 
+#include "../pci-host-common.h"
 #include "pcie-designware.h"
 #include "pcie-qcom.h"
 #include "pcie-qcom-cesta.h"
@@ -74,6 +75,7 @@ enum qcom_cesta_state {
 	CESTA_OFF_PENDING,
 	CESTA_ACTIVE,
 	CESTA_HELD,
+	CESTA_OFF,
 	CESTA_RELEASED,
 	CESTA_BROKEN,
 };
@@ -486,7 +488,7 @@ static struct pci_ops qcom_cesta_blocked_ops = {
  * Drain config cycles and close both buses under the same PCI lock. Do not
  * replace another driver's ops or allow a switch below the Root Port.
  */
-static int qcom_cesta_block(struct qcom_pcie *pcie)
+static int qcom_cesta_block_locked(struct qcom_pcie *pcie)
 {
 	struct dw_pcie_rp *pp = &pcie->pci->pp;
 	struct pci_bus *root = pp->bridge->bus, *child;
@@ -497,7 +499,7 @@ static int qcom_cesta_block(struct qcom_pcie *pcie)
 	if (IS_ENABLED(CONFIG_PCI_LOCKLESS_CONFIG) || pp->use_imsi_rx || pp->ecam_enabled)
 		return -EOPNOTSUPP;
 
-	down_read(&pci_bus_sem);
+	lockdep_assert_held_read(&pci_bus_sem);
 	if (!list_is_singular(&root->children))
 		goto out;
 	child = list_first_entry(&root->children, struct pci_bus, node);
@@ -518,6 +520,15 @@ static int qcom_cesta_block(struct qcom_pcie *pcie)
 	}
 	raw_spin_unlock_irqrestore(&pci_lock, flags);
 out:
+	return ret;
+}
+
+static int qcom_cesta_block(struct qcom_pcie *pcie)
+{
+	int ret;
+
+	down_read(&pci_bus_sem);
+	ret = qcom_cesta_block_locked(pcie);
 	up_read(&pci_bus_sem);
 	return ret;
 }
@@ -883,18 +894,340 @@ static int qcom_cesta_begin(struct qcom_pcie *pcie)
 	return qcom_cesta_confirm(pcie);
 }
 
-/*
- * Once CESTA runs the controller, the link stays with it through s2idle,
- * whether or not an endpoint is armed for wakeup: CESTA does not take a
- * controller back after an off vote. Only a link to endpoints that their
- * drivers keep running in D0 may be handed over, though, as CESTA cannot
- * hold a link to an endpoint that was powered down. A link with no endpoint
- * kept running is torn down as without CESTA, which releases CESTA for good;
- * an endpoint kept running whose link cannot be handed over fails the
- * suspend, as tearing its link down would leave it in D0 without one.
- *
- * Return: 1 to tear the link down, 0 or an error otherwise.
- */
+/* RC0 only. The GCC status window remains accessible across collapse. */
+#define RC0_GCC_VOTE		0x5214c
+#define RC0_GCC_GDSCR		0x6b004
+#define RC0_GCC_CFG		0x6b008
+
+static int qcom_off_domain(struct device *dev, bool down)
+{
+	struct generic_pm_domain *pd;
+	struct platform_device *gcc;
+	struct regmap *map;
+	u32 vote, power, cfg;
+	int i, ret;
+
+	if (!down) {
+		ret = dev_pm_genpd_check_hwmode_on(dev, false);
+		if (ret)
+			return ret;
+	}
+	/* A prior successful provider check established the genpd attachment. */
+	pd = pd_to_genpd(dev->pm_domain);
+	if (pd->device_count != 1 || !list_empty(&pd->parent_links) ||
+	    dev_pm_genpd_get_hwmode(dev) != down ||
+	    !of_device_is_compatible(pd->dev.of_node, "qcom,kaanapali-gcc") ||
+	    strcmp(pd->name, "gcc_pcie_0_gdsc"))
+		return -EBUSY;
+	gcc = of_find_device_by_node(pd->dev.of_node);
+	if (!gcc)
+		return -ENODEV;
+	map = dev_get_regmap(&gcc->dev, NULL);
+	put_device(&gcc->dev);
+	/* The attached domain pins its provider throughout system sleep. */
+	if (!map)
+		return -ENODEV;
+	ret = regmap_read(map, RC0_GCC_VOTE, &vote);
+	if (ret || vote == U32_MAX || !!(vote & BIT(0)) != down)
+		return ret ?: -EIO;
+	for (i = 0; i < 100; i++) {
+		ret = regmap_read(map, RC0_GCC_GDSCR, &power);
+		if (ret || power == U32_MAX)
+			return ret ?: -EIO;
+		ret = regmap_read(map, RC0_GCC_CFG, &cfg);
+		if (ret || cfg == U32_MAX)
+			return ret ?: -EIO;
+		if (!!(power & BIT(31)) != down && !!(cfg & BIT(16)) != down &&
+		    !!(cfg & BIT(15)) == down)
+			break;
+		if (!down)
+			return -EIO;
+		udelay(10);
+	}
+	ret = regmap_read(map, RC0_GCC_VOTE, &vote);
+	if (ret || vote == U32_MAX || !!(vote & BIT(0)) != down)
+		return ret ?: -EIO;
+	return i == 100 ? -ETIMEDOUT : 0;
+}
+
+/* PCI must not restore a saved Gen3 target under the Gen2 restart vote. */
+static bool qcom_off_saved_gen2(struct pci_dev *port)
+{
+	struct pci_cap_saved_state *saved = pci_find_saved_cap(port, PCI_CAP_ID_EXP);
+	u16 *words;
+
+	/* pci_save_pcie_state() saves LNKCTL2 as the sixth word. */
+	if (!saved || saved->cap.size < 6 * sizeof(u16))
+		return false;
+	words = (u16 *)saved->cap.data;
+	return FIELD_GET(PCI_EXP_LNKCTL2_TLS, words[5]) == 2;
+}
+
+static int qcom_off_link(struct qcom_pcie *pcie)
+{
+	struct qcom_cesta *c = pcie->cesta;
+	u16 status, ctl, width;
+	int ret;
+
+	ret = qcom_cesta_confirm(pcie);
+	if (ret)
+		return ret;
+	ret = qcom_cesta_link(pcie);
+	if (ret <= 0)
+		return ret ?: -ENOLINK;
+	ret = qcom_cesta_wait_link(pcie, &status);
+	if (ret)
+		return ret;
+	ctl = readw(pcie->pci->dbi_base + c->lnksta - PCI_EXP_LNKSTA + PCI_EXP_LNKCTL2);
+	width = FIELD_GET(PCI_EXP_LNKSTA_NLW, status);
+	if (!width || width > 2)
+		return -EIO;
+	if (FIELD_GET(PCI_EXP_LNKSTA_CLS, status) == 1 &&
+	    FIELD_GET(PCI_EXP_LNKCTL2_TLS, ctl) == 1)
+		return -ERANGE;
+	if (FIELD_GET(PCI_EXP_LNKSTA_CLS, status) != 2 ||
+	    FIELD_GET(PCI_EXP_LNKCTL2_TLS, ctl) != 2)
+		return -EIO;
+	return 0;
+}
+
+static int qcom_off_close(struct qcom_pcie *pcie)
+{
+	struct pci_bus *root = pcie->pci->pp.bridge->bus;
+	struct pci_dev *port, *ep = pcie->off_ep;
+	struct pci_bus *bus;
+	u16 rp_pm, pm, cmd;
+	int ret;
+
+	lockdep_assert_held_read(&pci_bus_sem);
+	if (!ep || !list_is_singular(&root->devices) || !list_is_singular(&root->children))
+		return -EBUSY;
+	bus = list_first_entry(&root->children, struct pci_bus, node);
+	port = list_first_entry(&root->devices, struct pci_dev, bus_list);
+	if (bus->self != port || !list_is_singular(&bus->devices) ||
+	    !list_empty(&bus->children) ||
+	    list_first_entry(&bus->devices, struct pci_dev, bus_list) != ep ||
+	    !ep->dev.driver || pci_is_bridge(ep) || pci_channel_offline(ep) ||
+	    pci_channel_offline(port) || !ep->pm_cap || !port->pm_cap ||
+	    !ep->state_saved || !port->state_saved || !qcom_off_saved_gen2(port) ||
+	    ep->current_state != PCI_D3hot || port->current_state != PCI_D3hot ||
+	    device_may_wakeup(&ep->dev) || ep->no_d3cold || !ep->d3cold_allowed ||
+	    port->no_d3cold || !port->d3cold_allowed)
+		return -EBUSY;
+
+	ret = qcom_cesta_confirm(pcie);
+	if (!ret)
+		ret = qcom_cesta_take_core(pcie);
+	if (ret)
+		goto isolate;
+	ret = qcom_off_domain(pcie->pci->dev, false);
+	if (ret)
+		goto isolate;
+	ret = qcom_off_link(pcie);
+	if (ret == -ERANGE)
+		return -EBUSY;
+	if (ret)
+		goto isolate;
+	if (pci_read_config_word(port, port->pm_cap + PCI_PM_CTRL, &rp_pm) ||
+	    rp_pm == 0xffff ||
+	    pci_read_config_word(ep, ep->pm_cap + PCI_PM_CTRL, &pm) || pm == 0xffff ||
+	    pci_read_config_word(ep, PCI_COMMAND, &cmd) || cmd == 0xffff) {
+		ret = -EIO;
+		goto isolate;
+	}
+	if ((rp_pm & PCI_PM_CTRL_STATE_MASK) != PCI_D3hot ||
+	    (pm & PCI_PM_CTRL_STATE_MASK) != PCI_D3hot ||
+	    (pm & PCI_PM_CTRL_PME_ENABLE) || (cmd & PCI_COMMAND_MASTER))
+		return -EBUSY;
+	return qcom_cesta_block_locked(pcie);
+
+isolate:
+	/* Even an aborted suspend is followed by child config restore. */
+	if (qcom_cesta_block_locked(pcie))
+		dev_err(pcie->pci->dev, "Failed to fence PCI config access\n");
+	return qcom_cesta_fail(pcie, ret);
+}
+
+static int qcom_off_collapse(struct qcom_pcie *pcie)
+{
+	struct qcom_cesta *c = pcie->cesta;
+	struct device *dev = pcie->pci->dev;
+	struct crm_result result;
+	int ret;
+
+	ret = qcom_pcie_off_stop(pcie);
+	if (ret)
+		return ret;
+	ret = crm_hw_vote_result(c->crm, CRM_PERF_OFF, CRM_PERF_OFF, c->bank, &result);
+	if (ret || result.stage != CRM_ACKED || result.target != 3 - c->bank)
+		return ret ?: -EIO;
+	ret = crm_hw_off_accepted(c->crm, result.target);
+	if (!ret)
+		ret = qcom_off_domain(dev, false);
+	if (!ret)
+		ret = dev_pm_genpd_set_hwmode(dev, true);
+	if (ret)
+		return ret;
+	c->vote = CESTA_HW;
+	ret = qcom_off_domain(dev, true);
+	if (!ret)
+		ret = crm_hw_off_status(c->crm, false);
+	if (!ret)
+		ret = qcom_off_domain(dev, true);
+	if (ret)
+		return ret;
+	c->bank = result.target;
+	c->state = CESTA_OFF;
+	return 0;
+}
+
+static int qcom_cesta_off_suspend(struct qcom_pcie *pcie)
+{
+	struct qcom_pcie_resources_2_7_0 *res = &pcie->res.v2_7_0;
+	struct qcom_cesta *c = pcie->cesta;
+	struct dw_pcie *pci = pcie->pci;
+	struct qcom_pcie_port *port;
+	bool pme;
+	int ret;
+
+	if (!pcie->off_ep || !pcie->pm_transition || !pcie->speed_suspended ||
+	    !pcie->speed_ready || !pcie->use_pm_opp || pcie->bw_ep || pcie->bw_lost ||
+	    pcie->reset_failed || pcie->reset_unpowered || pcie->wake_armed ||
+	    pcie->drv_active || pci->suspended || c->state != CESTA_ACTIVE ||
+	    c->child || c->pending_bank || qcom_cesta_return_pending(c) ||
+	    c->perf != CRM_PERF_GEN(2) || c->handoff.opp_off || c->handoff.mapped ||
+	    c->handoff.routed || c->handoff.bw_off || c->handoff.clks_off ||
+	    c->handoff.mem_off || c->handoff.cpu_off ||
+	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE || !qcom_pcie_off_supported(pcie) ||
+	    !pci_host_common_d3cold_possible(pci->pp.bridge, &pme) || pme)
+		return -EBUSY;
+
+	down_read(&pci_bus_sem);
+	mutex_lock(&pcie->reset_lock);
+	ret = qcom_off_close(pcie);
+	mutex_unlock(&pcie->reset_lock);
+	up_read(&pci_bus_sem);
+	if (ret)
+		return ret;
+
+	/* Once PME is sent, even a timeout may be followed by late L2. */
+	ret = qcom_off_collapse(pcie);
+	if (ret)
+		goto fail;
+	port = list_first_entry(&pcie->ports, struct qcom_pcie_port, list);
+	ret = phy_power_off(port->phy);
+	if (ret)
+		goto fail;
+	clk_bulk_disable_unprepare(res->num_clks, res->clks);
+	ret = regulator_bulk_disable(ARRAY_SIZE(res->supplies), res->supplies);
+	if (ret)
+		goto fail;
+	pci->suspended = true;
+	c->handoff.opp_off = true;
+	ret = dev_pm_opp_set_opp(pci->dev, NULL);
+	if (!ret)
+		return 0;
+fail:
+	return qcom_cesta_fail(pcie, ret);
+}
+
+static int qcom_off_reclaim(struct qcom_pcie *pcie)
+{
+	struct qcom_cesta *c = pcie->cesta;
+	struct device *dev = pcie->pci->dev;
+	int ret;
+
+	ret = qcom_pcie_set_max_opp(dev);
+	if (ret)
+		return ret;
+	c->handoff.opp_off = false;
+	c->vote = CESTA_SW_REQUESTED;
+	ret = dev_pm_genpd_set_hwmode(dev, false);
+	if (ret)
+		return ret;
+	c->vote = CESTA_SW_UNVERIFIED;
+	ret = qcom_off_domain(dev, false);
+	if (ret)
+		return ret;
+	c->vote = CESTA_SW;
+	ret = crm_hw_restart(c->crm, c->bank);
+	if (ret)
+		return ret;
+	c->bank = 3 - c->bank;
+	return qcom_pcie_off_start(pcie);
+}
+
+static int qcom_off_route(struct qcom_pcie *pcie)
+{
+	struct dw_pcie *pci = pcie->pci;
+	struct qcom_cesta *c = pcie->cesta;
+	u32 mask = CESTA_CLKREQ_SEL | CESTA_L1SUB_TIMEOUT_EN;
+	u32 val;
+	u16 ctl;
+	int ret;
+
+	ret = qcom_off_link(pcie);
+	if (ret)
+		return ret;
+	ctl = dw_pcie_readw_dbi(pci, c->lnksta - PCI_EXP_LNKSTA + PCI_EXP_LNKCTL);
+	if ((ctl & PCI_EXP_LNKCTL_ASPMC) || dw_pcie_get_ltssm(pci) != DW_PCIE_LTSSM_L0)
+		return -ENOLINK;
+	ret = qcom_cesta_confirm(pcie);
+	if (!ret)
+		ret = crm_hw_confirm_bank(c->crm, c->bank);
+	if (ret || dw_pcie_get_ltssm(pci) != DW_PCIE_LTSSM_L0)
+		return ret ?: -ENOLINK;
+
+	/* The SM survived. Restore routing only, not its program or D0 vote. */
+	val = readl(pcie->parf + PARF_CESTA_CFG);
+	if (val == U32_MAX)
+		return -EIO;
+	writel(val | mask, pcie->parf + PARF_CESTA_CFG);
+	val = readl(pcie->parf + PARF_CESTA_CFG);
+	if (val == U32_MAX || (val & mask) != mask)
+		return -EIO;
+	return qcom_pcie_off_irq(pcie);
+}
+
+static int qcom_cesta_off_resume(struct qcom_pcie *pcie)
+{
+	struct dw_pcie *pci = pcie->pci;
+	struct qcom_cesta *c = pcie->cesta;
+	int ret;
+
+	if (!pcie->off_ep || !pcie->pm_transition || !pcie->speed_suspended ||
+	    pcie->speed_ready || !pci->suspended || !c->handoff.opp_off ||
+	    !c->child || c->vote != CESTA_HW || (c->bank != 1 && c->bank != 2) ||
+	    c->perf != CRM_PERF_GEN(2) || c->pending_bank || pcie->bw_ep ||
+	    pcie->reset_failed || pcie->reset_unpowered || !qcom_pcie_off_supported(pcie) ||
+	    pci->pp.bridge->bus->ops != &qcom_cesta_blocked_ops ||
+	    c->child->ops != &qcom_cesta_blocked_ops)
+		return qcom_cesta_fail(pcie, -EIO);
+
+	ret = qcom_off_reclaim(pcie);
+	if (!ret)
+		ret = qcom_off_route(pcie);
+	if (!ret)
+		ret = qcom_off_link(pcie);
+	if (!ret)
+		ret = qcom_pcie_cover_retained(pcie);
+	if (!ret)
+		ret = qcom_off_link(pcie);
+	if (!ret)
+		ret = crm_hw_confirm_bank(c->crm, c->bank);
+	if (!ret)
+		ret = qcom_off_link(pcie);
+	if (!ret)
+		ret = qcom_cesta_unblock(pcie);
+	if (ret)
+		return qcom_cesta_fail(pcie, ret);
+	pci->suspended = false;
+	pcie->speed_ready = true;
+	c->state = CESTA_ACTIVE;
+	return 0;
+}
+
+/* An active SM needs explicit shutdown permission or a retained endpoint. */
 int qcom_cesta_suspend_noirq(struct qcom_pcie *pcie)
 {
 	struct qcom_pcie_ep_scan scan = {};
@@ -903,6 +1236,10 @@ int qcom_cesta_suspend_noirq(struct qcom_pcie *pcie)
 
 	if (cesta->state == CESTA_BROKEN)
 		return -EIO;
+	if (pcie->off_ep)
+		return qcom_cesta_off_suspend(pcie);
+	if (cesta->state == CESTA_OFF || qcom_cesta_pending(cesta))
+		return -EBUSY;
 	if (qcom_cesta_return_pending(cesta)) {
 		ret = qcom_cesta_take_core(pcie);
 		if (ret)
@@ -912,15 +1249,8 @@ int qcom_cesta_suspend_noirq(struct qcom_pcie *pcie)
 	pci_walk_bus(pcie->pci->pp.bridge->bus, qcom_pcie_ep_scan_one, &scan);
 	if (pcie->bw_lost || (pcie->bw_ep && !scan.kept))
 		return -EBUSY;
-	if (!scan.kept) {
-		if (!qcom_cesta_started(cesta))
-			return 1;
-		ret = qcom_cesta_confirm(pcie);
-		if (ret)
-			return ret;
-		ret = qcom_cesta_link(pcie);
-		return ret < 0 ? ret : 1;
-	}
+	if (!scan.kept)
+		return qcom_cesta_started(cesta) ? -EBUSY : 1;
 	if (!qcom_cesta_started(cesta) || scan.dropped ||
 	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
 		return -EBUSY;
@@ -953,6 +1283,8 @@ int qcom_cesta_suspend_noirq(struct qcom_pcie *pcie)
 
 int qcom_cesta_resume_noirq(struct qcom_pcie *pcie)
 {
+	if (pcie->cesta->state == CESTA_OFF)
+		return qcom_cesta_off_resume(pcie);
 	return qcom_cesta_reclaim(pcie, false);
 }
 
@@ -985,7 +1317,7 @@ bool qcom_cesta_irq_blocked(const struct qcom_cesta *cesta)
 
 bool qcom_cesta_held(const struct qcom_cesta *cesta)
 {
-	return cesta && cesta->state == CESTA_HELD;
+	return cesta && (cesta->state == CESTA_HELD || cesta->state == CESTA_OFF);
 }
 
 bool qcom_cesta_speed_available(const struct qcom_cesta *cesta)

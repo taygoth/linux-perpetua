@@ -1160,14 +1160,15 @@ recover:
 	/* No worker can enter between the failure and the access decision. */
 	ath12k_core_queue_reset(ab);
 	if (!p->link_unconfirmed && !p->bw_cookie) {
+		bool accepted;
+
+		/* Check the actual reset request before unpark can consume it. */
+		scoped_guard(spinlock_irqsave, &ab->recovery_lock)
+			accepted = ab->reset_deferred &&
+				   !test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags);
 		ath12k_pci_pm_release(p);
-		/* The reset owns restart, not mac80211. Never report this on
-		 * a failed PCI restore or during removal.
-		 */
-		if (owner == ATH12K_PM_MAC && action != ATH12K_PM_ENTER &&
-		    action != ATH12K_PM_BEGIN &&
-		    !test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags) &&
-		    test_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags))
+		if (accepted && owner == ATH12K_PM_MAC &&
+		    action != ATH12K_PM_ENTER && action != ATH12K_PM_BEGIN)
 			return -EINPROGRESS;
 	}
 	return -ENOTRECOVERABLE;

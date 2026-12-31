@@ -265,8 +265,13 @@ int mhi_ready_state_transition(struct mhi_controller *mhi_cntrl)
 
 	/* Publish READY only after ring reset, never across a concurrent STOP. */
 	spin_lock_irq(&mhi_cntrl->bw.lock);
-	if (mhi_cntrl->bw.epoch == bw_epoch)
+	if (mhi_cntrl->bw.epoch == bw_epoch) {
 		mhi_cntrl->bw.ready = true;
+		mhi_cntrl->bw.irqs_closed = false;
+		mhi_cntrl->bw.ctrl_open = false;
+		mhi_cntrl->bw.intvec_pending = false;
+		mhi_cntrl->bw.tx_closed = false;
+	}
 	spin_unlock_irq(&mhi_cntrl->bw.lock);
 
 	/* Set MHI to M0 state */
@@ -828,6 +833,7 @@ void mhi_pm_st_worker(struct work_struct *work)
 							st_worker);
 
 	spin_lock_irq(&mhi_cntrl->transition_lock);
+	mhi_cntrl->st_running = true;
 	list_splice_tail_init(&mhi_cntrl->transition_list, &head);
 	spin_unlock_irq(&mhi_cntrl->transition_lock);
 
@@ -886,6 +892,10 @@ void mhi_pm_st_worker(struct work_struct *work)
 		}
 		kfree(itr);
 	}
+
+	spin_lock_irq(&mhi_cntrl->transition_lock);
+	mhi_cntrl->st_running = false;
+	spin_unlock_irq(&mhi_cntrl->transition_lock);
 }
 
 int mhi_pm_suspend(struct mhi_controller *mhi_cntrl)
@@ -1192,6 +1202,8 @@ static int mhi_fast_transition(struct mhi_controller *c, u64 expected, bool resu
 			goto out;
 		/* Last host observation before commit, not a DMA fence. */
 		ret = mhi_fast_check(c, expected, true);
+		if (!ret)
+			ret = mhi_fast_rings_idle(c);
 		if (!ret && mhi_fast_commit(c))
 			ret = -ENOTRECOVERABLE;
 	}
@@ -1203,46 +1215,122 @@ out:
 	return ret;
 }
 
+/* IRQ admission is closed before synchronizing. No tasklet is left disabled
+ * across suspend: shutdown may need to kill it without a matching resume.
+ */
+static void mhi_fast_drain_irqs(struct mhi_controller *c)
+{
+	u32 i;
+
+	synchronize_irq(c->irq[0]);
+	for (i = 0; i < c->total_ev_rings; i++)
+		synchronize_irq(c->irq[c->mhi_event[i].irq]);
+	for (i = 0; i < c->total_ev_rings; i++)
+		if (c->mhi_event[i].data_type != MHI_ER_BW_SCALE)
+			tasklet_kill(&c->mhi_event[i].task);
+}
+
+/* Caller holds pm_lock and bw.lock. Recheck every retained ER for lost edges.
+ * BW stays paused until the owner separately opens its session.
+ */
+static void mhi_fast_reopen(struct mhi_controller *c)
+{
+	u32 i;
+
+	c->bw.tx_closed = false;
+	c->bw.irqs_closed = false;
+	c->bw.ctrl_open = false;
+	if (c->bw.intvec_pending) {
+		c->bw.intvec_pending = false;
+		irq_wake_thread(c->irq[0], c);
+	}
+	for (i = 0; i < c->total_ev_rings; i++)
+		if (c->mhi_event[i].data_type != MHI_ER_BW_SCALE)
+			mhi_handle_event(&c->mhi_event[i]);
+}
+
 static int mhi_fast_session(struct mhi_controller *c, u64 expected, bool resume)
 {
 	enum mhi_callback reason = MHI_CB_IDLE;
-	u32 m0;
+	u32 i, m0;
 	int ret, check;
 
-	if (!list_empty(&c->lpm_chans))
+	if (!list_empty(&c->lpm_chans) || !c->mhi_event || !c->total_ev_rings)
 		return -EOPNOTSUPP;
+	for (i = 0; i < c->total_ev_rings; i++)
+		if (c->mhi_event[i].offload_ev || c->mhi_event[i].cl_manage)
+			return -EOPNOTSUPP;
 
 	write_lock_irq(&c->pm_lock);
 	spin_lock(&c->bw.lock);
 	ret = mhi_fast_check(c, expected, !resume);
+	if (!ret && (c->bw.tx_closed != resume || c->bw.irqs_closed != resume ||
+		     c->bw.ctrl_open))
+		ret = -EIO;
+	if (!ret)
+		c->bw.tx_closed = true;
 	spin_unlock(&c->bw.lock);
 	write_unlock_irq(&c->pm_lock);
 	if (ret)
 		return ret;
 
-	if (!resume)
-		mhi_fast_wait_m2(c);
+	if (!resume) {
+		wait_event_timeout(c->bw.wait, !READ_ONCE(c->bw.tx_users) ||
+				   !mhi_bw_session_valid(c, expected),
+				   msecs_to_jiffies(MHI_TIMEOUT_MS));
+		spin_lock_irq(&c->bw.lock);
+		if (!c->bw.ready || c->bw.epoch != expected) {
+			ret = -ESTALE;
+		} else if (c->bw.tx_users) {
+			c->bw.tx_closed = false;
+			ret = -EBUSY;
+		}
+		spin_unlock_irq(&c->bw.lock);
+		if (ret)
+			return ret;
 
-	tasklet_disable(&c->mhi_event->task);
+		mhi_fast_wait_m2(c);
+		spin_lock_irq(&c->bw.lock);
+		if (!c->bw.ready || c->bw.epoch != expected) {
+			spin_unlock_irq(&c->bw.lock);
+			return -ESTALE;
+		}
+		c->bw.irqs_closed = true;
+		spin_unlock_irq(&c->bw.lock);
+		mhi_fast_drain_irqs(c);
+
+		/* An EE event may have handed work off before the IRQ drain.
+		 * Never flush a worker which may itself need CTRL progress.
+		 */
+		spin_lock_irq(&c->transition_lock);
+		if (c->st_running || !list_empty(&c->transition_list))
+			ret = -EBUSY;
+		spin_unlock_irq(&c->transition_lock);
+	}
+
 	m0 = READ_ONCE(c->M0);
-	ret = mhi_fast_transition(c, expected, resume, &reason);
-	tasklet_enable(&c->mhi_event->task);
+	if (!ret)
+		ret = mhi_fast_transition(c, expected, resume, &reason);
 	/* Report a persistent intvec-only crash without replaying MMIO or reset. */
 	if (ret == -ENOTRECOVERABLE)
 		wake_up_all(&c->bw.wait);
 	if (reason != MHI_CB_IDLE && c->status_cb)
 		c->status_cb(c, reason);
-	if (ret && ret != -EBUSY && ret != -EAGAIN)
+	if (ret && (resume || (ret != -EBUSY && ret != -EAGAIN)))
 		return ret;
 
-	/* Only the host-owned control ring can be kicked with bw.lock held. */
 	write_lock_irq(&c->pm_lock);
 	spin_lock(&c->bw.lock);
 	check = mhi_fast_check(c, expected, ret != 0);
 	if (check && !ret && c->bw.epoch == expected)
 		mhi_bw_invalidate_locked(&c->bw);
-	if (!check && ret != -EAGAIN)
-		mhi_irq_handler(0, c->mhi_event);
+	if (ret && (!check || check == -EAGAIN)) {
+		mhi_fast_reopen(c);
+	} else if (!check && resume) {
+		/* Only CTRL may run until a fresh M0 is acknowledged. */
+		c->bw.ctrl_open = true;
+		mhi_handle_event(c->mhi_event);
+	}
 	spin_unlock(&c->bw.lock);
 	write_unlock_irq(&c->pm_lock);
 	if (ret)
@@ -1266,15 +1354,23 @@ static int mhi_fast_session(struct mhi_controller *c, u64 expected, bool resume)
 		pending = !ret && READ_ONCE(c->M0) == m0;
 		/* Retry CTRL once, not the transition or the wake vote. */
 		if (pending && !attempt)
-			mhi_irq_handler(0, c->mhi_event);
+			mhi_handle_event(c->mhi_event);
 		if (pending && attempt)
 			ret = -ETIMEDOUT;
-		if (ret && c->bw.epoch == expected)
-			mhi_bw_invalidate_locked(&c->bw);
+		if (ret) {
+			c->bw.ctrl_open = false;
+			if (c->bw.epoch == expected)
+				mhi_bw_invalidate_locked(&c->bw);
+		} else if (!pending) {
+			mhi_fast_reopen(c);
+		}
 		spin_unlock(&c->bw.lock);
 		write_unlock_irq(&c->pm_lock);
-		if (ret)
+		if (ret) {
+			mhi_fast_drain_irqs(c);
+			wake_up_all(&c->bw.wait);
 			return ret;
+		}
 		if (!pending)
 			break;
 	}
@@ -1552,6 +1648,13 @@ int mhi_async_power_up(struct mhi_controller *mhi_cntrl)
 		 */
 		mhi_write_reg(mhi_cntrl, mhi_cntrl->bhi, BHI_INTVEC, 0);
 	}
+
+	/* A new boot owns the IRQs, not a failed retained session. */
+	spin_lock_irq(&mhi_cntrl->bw.lock);
+	mhi_cntrl->bw.irqs_closed = false;
+	mhi_cntrl->bw.ctrl_open = false;
+	mhi_cntrl->bw.intvec_pending = false;
+	spin_unlock_irq(&mhi_cntrl->bw.lock);
 
 	/* IRQs have been requested during probe, so we just need to enable them. */
 	enable_irq(mhi_cntrl->irq[0]);

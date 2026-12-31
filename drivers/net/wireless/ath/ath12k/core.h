@@ -1074,9 +1074,14 @@ struct ath12k_base {
 	struct workqueue_struct *workqueue;
 	struct work_struct restart_work;
 	struct workqueue_struct *workqueue_aux;
-	/* Protects work admission, active count and deferred requests. */
+	/* Protects work admission, executor and deferred requests. */
 	spinlock_t recovery_lock;
-	unsigned int recovery_active;
+	bool recovery_active;
+	bool reset_active;
+	bool reset_blocked; /* reject late FW_READY from reset_generation */
+	int reset_generation;
+	int restart_generation;
+	int active_generation;
 	bool recovery_parked;
 	bool reset_deferred;
 	bool restart_deferred;
@@ -1092,7 +1097,7 @@ struct ath12k_base {
 	/* when the last reset was queued, in jiffies */
 	unsigned long reset_queued;
 
-	/* bumped when the QMI server goes away */
+	/* bumped on QMI server connect and disconnect */
 	atomic_t fw_generation;
 	struct work_struct update_11d_work;
 	u8 new_alpha2[2];
@@ -1284,6 +1289,7 @@ struct ath12k_fw_stats_pdev {
 	s32 mpdu_errs;
 };
 
+int ath12k_core_qmi_firmware_ready_gen(struct ath12k_base *ab, int gen);
 int ath12k_core_qmi_firmware_ready(struct ath12k_base *ab);
 void ath12k_core_hw_group_cleanup(struct ath12k_hw_group *ag);
 int ath12k_core_pre_init(struct ath12k_base *ab);
@@ -1309,6 +1315,7 @@ int ath12k_core_suspend_late(struct ath12k_base *ab);
 bool ath12k_core_wow_suspended(struct ath12k_base *ab);
 bool ath12k_core_park_recovery(struct ath12k_base *ab);
 void ath12k_core_unpark_recovery(struct ath12k_base *ab);
+void ath12k_core_queue_restart_gen(struct ath12k_base *ab, int gen);
 void ath12k_core_queue_restart(struct ath12k_base *ab);
 void ath12k_core_queue_reset(struct ath12k_base *ab);
 bool ath12k_core_reset_pending(struct ath12k_base *ab);
