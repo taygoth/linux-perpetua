@@ -993,6 +993,7 @@ struct ath12k_base {
 	struct {
 		enum ath12k_bus bus;
 		const struct ath12k_hif_ops *ops;
+		bool bw_retained;
 	} hif;
 
 	struct {
@@ -1072,6 +1073,12 @@ struct ath12k_base {
 	struct workqueue_struct *workqueue;
 	struct work_struct restart_work;
 	struct workqueue_struct *workqueue_aux;
+	/* Protects work admission, active count and deferred requests. */
+	spinlock_t recovery_lock;
+	unsigned int recovery_active;
+	bool recovery_parked;
+	bool reset_deferred;
+	bool restart_deferred;
 	struct work_struct reset_work;
 	atomic_t reset_count;
 	atomic_t recovery_count;
@@ -1299,6 +1306,9 @@ int ath12k_core_resume(struct ath12k_base *ab);
 int ath12k_core_suspend(struct ath12k_base *ab);
 int ath12k_core_suspend_late(struct ath12k_base *ab);
 bool ath12k_core_wow_suspended(struct ath12k_base *ab);
+bool ath12k_core_park_recovery(struct ath12k_base *ab);
+void ath12k_core_unpark_recovery(struct ath12k_base *ab);
+void ath12k_core_queue_restart(struct ath12k_base *ab);
 void ath12k_core_queue_reset(struct ath12k_base *ab);
 bool ath12k_core_reset_pending(struct ath12k_base *ab);
 extern int ath12k_wow_flags, ath12k_wow_d0; /* DRV-DEBUG */

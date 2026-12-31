@@ -99,7 +99,7 @@ int ath12k_wow_enable(struct ath12k *ar)
 
 	ath12k_warn(ab, "htc suspend not complete, failing after %d tries\n", i);
 
-	return -ETIMEDOUT;
+	return ab->hif.bw_retained ? -EAGAIN : -ETIMEDOUT;
 }
 
 int ath12k_wow_wakeup(struct ath12k *ar)
@@ -996,6 +996,12 @@ static int ath12k_wow_set_keepalive(struct ath12k *ar,
 	return err;
 }
 
+static void ath12k_wow_record_error(int *first, int ret)
+{
+	if (!*first)
+		*first = ret;
+}
+
 int ath12k_wow_op_suspend(struct ieee80211_hw *hw,
 			  struct cfg80211_wowlan *wowlan)
 {
@@ -1003,10 +1009,13 @@ int ath12k_wow_op_suspend(struct ieee80211_hw *hw,
 	struct ath12k *ar = ath12k_ah_to_ar(ah, 0);
 	bool abort_suspend = ar->ab->suspend_keeps_link_always;
 	bool wow_timeout = false;
+	int cleanup_ret = 0;
 	int ret;
 
 	lockdep_assert_wiphy(hw->wiphy);
 
+	if (ar->ab->suspend_drops_link)
+		return 1;
 	if (ath12k_core_reset_pending(ar->ab))
 		return -EBUSY;
 
@@ -1014,7 +1023,9 @@ int ath12k_wow_op_suspend(struct ieee80211_hw *hw,
 	if (test_bit(ATH12K_FLAG_RECOVERY, &ar->ab->dev_flags))
 		return 1;
 
-	ath12k_hif_bw_control(ar->ab, ATH12K_BW_PAUSE);
+	ret = ath12k_hif_pm_step(ar->ab, ATH12K_PM_MAC, ATH12K_PM_BEGIN);
+	if (ret)
+		return ret;
 	ret = ath12k_wow_cleanup(ar);
 	if (ret) {
 		ath12k_warn(ar->ab, "failed to clear wow wakeup events: %d\n",
@@ -1076,15 +1087,19 @@ int ath12k_wow_op_suspend(struct ieee80211_hw *hw,
 		ath12k_warn(ar->ab, "failed to start wow: %d\n", ret);
 		/* A missing ACK does not rule out firmware suspend. */
 		wow_timeout = ret == -ETIMEDOUT;
+		if (wow_timeout && ar->ab->hif.bw_retained)
+			goto failed_wakeup;
 		goto disable_keepalive;
 	}
 
 	ath12k_hif_irq_disable(ar->ab);
 	ath12k_hif_ce_irq_disable(ar->ab);
 
-	ret = ath12k_hif_suspend(ar->ab);
+	ret = ath12k_hif_pm_step(ar->ab, ATH12K_PM_MAC, ATH12K_PM_ENTER);
 	if (ret) {
 		ath12k_warn(ar->ab, "failed to suspend hif: %d\n", ret);
+		if (ar->ab->hif.bw_retained && (ret == -ENOTRECOVERABLE || ret == -ESTALE))
+			goto failed_wakeup;
 		goto wakeup;
 	}
 
@@ -1092,8 +1107,10 @@ int ath12k_wow_op_suspend(struct ieee80211_hw *hw,
 
 wakeup:
 	/* the wakeup completes with an event from the firmware */
-	ath12k_hif_ce_irq_enable(ar->ab);
-	ath12k_hif_irq_enable(ar->ab);
+	if (!ar->ab->hif.bw_retained) {
+		ath12k_hif_ce_irq_enable(ar->ab);
+		ath12k_hif_irq_enable(ar->ab);
+	}
 	WRITE_ONCE(ar->ab->wow.wake_armed, false);
 	if (ath12k_wow_wakeup(ar)) {
 		/* no power cycle on this host would bring the firmware back */
@@ -1106,24 +1123,39 @@ wakeup:
 	/* After HIF failure, abort even on hosts that normally fall back. */
 	abort_suspend = true;
 disable_keepalive:
-	if (ath12k_wow_set_keepalive(ar, WMI_STA_KEEPALIVE_METHOD_NULL_FRAME,
-				     WMI_STA_KEEPALIVE_INTERVAL_DISABLE))
+	cleanup_ret = ath12k_wow_set_keepalive(ar, WMI_STA_KEEPALIVE_METHOD_NULL_FRAME,
+					       WMI_STA_KEEPALIVE_INTERVAL_DISABLE);
+	if (cleanup_ret)
 		ath12k_warn(ar->ab, "failed to undo wow keepalive\n");
 clear_action_wakeups:
-	ath12k_wow_clear_action_wakeups(ar);
+	ath12k_wow_record_error(&cleanup_ret, ath12k_wow_clear_action_wakeups(ar));
 clear_filter:
-	ath12k_wow_clear_hw_filter(ar);
+	ath12k_wow_record_error(&cleanup_ret, ath12k_wow_clear_hw_filter(ar));
 disable_gtk:
-	ath12k_gtk_rekey_offload(ar, false);
+	ath12k_wow_record_error(&cleanup_ret, ath12k_gtk_rekey_offload(ar, false));
 disable_arp:
-	ath12k_wow_arp_ns_offload(ar, false);
+	ath12k_wow_record_error(&cleanup_ret, ath12k_wow_arp_ns_offload(ar, false));
 cleanup:
-	ath12k_wow_nlo_cleanup(ar);
-	ath12k_wow_cleanup(ar);
+	ath12k_wow_record_error(&cleanup_ret, ath12k_wow_nlo_cleanup(ar));
+	ath12k_wow_record_error(&cleanup_ret, ath12k_wow_cleanup(ar));
+	if (cleanup_ret && ar->ab->hif.bw_retained) {
+		ret = cleanup_ret;
+		goto failed_wakeup;
+	}
 exit:
-	if (!wow_timeout)
-		ath12k_hif_bw_control(ar->ab, ATH12K_BW_RESUME);
+	if (!wow_timeout) {
+		int err = ath12k_hif_pm_step(ar->ab, ATH12K_PM_MAC, ATH12K_PM_FINISH);
+
+		if (err) {
+			ret = err;
+			goto failed_wakeup;
+		}
+	}
+	return abort_suspend ? (ret < 0 ? ret : -EIO) : 1;
 failed_wakeup:
+	WRITE_ONCE(ar->ab->wow.wake_armed, false);
+	if (ar->ab->hif.bw_retained)
+		ath12k_hif_pm_step(ar->ab, ATH12K_PM_MAC, ATH12K_PM_ABORT);
 	/* A positive value lets mac80211 continue without WoW. */
 	if (!abort_suspend)
 		return 1;
@@ -1158,18 +1190,21 @@ int ath12k_wow_op_resume(struct ieee80211_hw *hw)
 	 * restarts mac80211, as after any other crash. It leaves the interrupts
 	 * for the restart to enable.
 	 */
-	if (test_bit(ATH12K_FLAG_RECOVERY, &ar->ab->dev_flags) ||
-	    ah->state == ATH12K_HW_STATE_RESTARTING)
+	if (!ar->ab->hif.bw_retained &&
+	    (test_bit(ATH12K_FLAG_RECOVERY, &ar->ab->dev_flags) ||
+	     ah->state == ATH12K_HW_STATE_RESTARTING))
 		return 0;
 
-	ret = ath12k_hif_resume(ar->ab);
+	ret = ath12k_hif_pm_step(ar->ab, ATH12K_PM_MAC, ATH12K_PM_EXIT);
 	if (ret) {
 		ath12k_warn(ar->ab, "failed to resume hif: %d\n", ret);
 		goto exit;
 	}
 
-	ath12k_hif_ce_irq_enable(ar->ab);
-	ath12k_hif_irq_enable(ar->ab);
+	if (!ar->ab->hif.bw_retained) {
+		ath12k_hif_ce_irq_enable(ar->ab);
+		ath12k_hif_irq_enable(ar->ab);
+	}
 
 	ret = ath12k_wow_wakeup(ar);
 	if (ret) {
@@ -1211,10 +1246,16 @@ int ath12k_wow_op_resume(struct ieee80211_hw *hw)
 		goto exit;
 	}
 
-	ath12k_hif_bw_control(ar->ab, ATH12K_BW_RESUME);
+	ret = ath12k_hif_pm_step(ar->ab, ATH12K_PM_MAC, ATH12K_PM_FINISH);
+	if (ret)
+		goto exit;
 	return 0;
 
 exit:
+	if (ar->ab->hif.bw_retained) {
+		ath12k_hif_pm_step(ar->ab, ATH12K_PM_MAC, ATH12K_PM_ABORT);
+		return ret ?: -EIO;
+	}
 	if (ah->state != ATH12K_HW_STATE_ON) {
 		ath12k_warn(ar->ab, "encountered unexpected device state %d on resume, cannot recover\n",
 			    ah->state);

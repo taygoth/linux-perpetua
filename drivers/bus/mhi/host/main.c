@@ -727,6 +727,7 @@ bool mhi_bw_session_valid(struct mhi_controller *c, u64 epoch)
 	spin_unlock_irqrestore(&c->bw.lock, flags);
 	return valid;
 }
+EXPORT_SYMBOL_GPL(mhi_bw_session_valid);
 
 /* Caller holds pm_lock and bw.lock. A late DMA publication is not excluded. */
 int mhi_bw_check_paused(struct mhi_controller *c, u64 epoch, bool entering)

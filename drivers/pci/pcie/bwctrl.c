@@ -355,7 +355,7 @@ static int pcie_bw_scale_locked(struct pci_dev *port, struct pci_dev *ep,
 				u8 speed, u8 width, enum pcie_bw_op op, u64 *cookie)
 {
 	int (*change)(struct pci_dev *port, u16 target, u8 expected_width);
-	int ret = -EBUSY;
+	int ret = op == PCIE_BW_RESTORE ? -EDEADLK : -EBUSY;
 
 	if (op == PCIE_BW_CANCEL)
 		return pcie_aspm_change_speed(port, ep, 0, 0, op, cookie, NULL);
@@ -374,6 +374,8 @@ static int pcie_bw_scale_locked(struct pci_dev *port, struct pci_dev *ep,
 	change = op == PCIE_BW_SET ? pcie_bw_change : pcie_bw_pm_change;
 	if (!pci_channel_offline(port) && !pci_channel_offline(ep))
 		ret = pcie_aspm_change_speed(port, ep, speed, width, op, cookie, change);
+	if (ret == -EDEADLK)
+		ret = -EIO;
 put_ep:
 	pm_runtime_put(&ep->dev);
 put_port:
@@ -417,7 +419,7 @@ static int pcie_bw_request(struct pci_dev *ep, u8 speed, u8 width,
 	 * Do not wait for its lock under the endpoint PM lock.
 	 */
 	if (op != PCIE_BW_CANCEL && !device_trylock(&port->dev)) {
-		ret = op == PCIE_BW_SET ? -EDEADLK : -EBUSY;
+		ret = op == PCIE_BW_LIMIT ? -EBUSY : -EDEADLK;
 		goto out;
 	}
 	down_read(&pcie_bwctrl_setspeed_rwsem);
@@ -428,12 +430,9 @@ static int pcie_bw_request(struct pci_dev *ep, u8 speed, u8 width,
 	if (op == PCIE_BW_CANCEL) {
 		ret = pcie_bw_scale_locked(port, ep, speed, width, op, cookie);
 	} else if (test_and_set_bit_lock(PCI_LINK_BW_BUSY, &port->priv_flags)) {
-		ret = op == PCIE_BW_SET ? -EDEADLK : -EBUSY;
+		ret = op == PCIE_BW_LIMIT ? -EBUSY : -EDEADLK;
 	} else {
 		ret = pcie_bw_scale_locked(port, ep, speed, width, op, cookie);
-		/* Reserve -EDEADLK exclusively for pre-dispatch contention. */
-		if (ret == -EDEADLK)
-			ret = -EIO;
 		clear_bit_unlock(PCI_LINK_BW_BUSY, &port->priv_flags);
 	}
 	if (data)
@@ -495,8 +494,9 @@ EXPORT_SYMBOL_GPL(pcie_bw_limit);
  * @cookie: reservation to consume on success
  *
  * Context: as for pcie_bw_limit().
- * Return: zero on success, negative errno otherwise. Failure does not
- * authorize traffic or another retrain.
+ * Return: zero on success. Only -EDEADLK denotes contention before
+ * dispatch and permits retry with the original cookie. No error
+ * authorizes endpoint traffic.
  */
 int pcie_bw_restore(struct pci_dev *ep, u64 cookie)
 {

@@ -273,6 +273,8 @@ int ath12k_mhi_register(struct ath12k_pci *ab_pci)
 	    pcie_bw_scale_supported(ab_pci->pdev)) {
 		config = ab->hw_params->mhi_config_bw;
 		mhi_ctrl->bw_scale = ath12k_mhi_op_bw_scale;
+		ab_pci->bw_capable = ab->hw_rev == ATH12K_HW_WCN7860_HW20;
+		ab->hif.bw_retained = ab_pci->bw_capable && ab->suspend_keeps_link_always;
 	}
 
 	ret = mhi_register_controller(mhi_ctrl, config);
@@ -431,7 +433,10 @@ static int ath12k_mhi_pm_suspend(struct ath12k_pci *ab_pci)
 	int ret, i;
 
 	for (i = 0; ; i++) {
-		if (ab_pci->ab->suspend_keeps_link_always)
+		if (ab_pci->ab->hif.bw_retained)
+			ret = mhi_pm_fast_suspend_session(ab_pci->mhi_ctrl,
+							  ab_pci->bw_epoch);
+		else if (ab_pci->ab->suspend_keeps_link_always)
 			ret = mhi_pm_fast_suspend(ab_pci->mhi_ctrl);
 		else
 			ret = mhi_pm_suspend(ab_pci->mhi_ctrl);
@@ -445,6 +450,8 @@ static int ath12k_mhi_pm_suspend(struct ath12k_pci *ab_pci)
 
 static int ath12k_mhi_pm_resume(struct ath12k_pci *ab_pci)
 {
+	if (ab_pci->ab->hif.bw_retained)
+		return mhi_pm_fast_resume_session(ab_pci->mhi_ctrl, ab_pci->bw_epoch);
 	if (ab_pci->ab->suspend_keeps_link_always)
 		return mhi_pm_fast_resume(ab_pci->mhi_ctrl);
 

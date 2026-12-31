@@ -327,7 +327,6 @@ void mhi_free_bhie_table(struct mhi_controller *mhi_cntrl,
 			 struct image_info *image_info);
 
 void mhi_bw_invalidate_locked(struct mhi_bw_state *bw);
-bool mhi_bw_session_valid(struct mhi_controller *c, u64 epoch);
 int mhi_bw_check_paused(struct mhi_controller *c, u64 epoch, bool entering);
 void mhi_bw_worker(struct work_struct *work);
 void mhi_bw_kick(struct mhi_controller *mhi_cntrl);

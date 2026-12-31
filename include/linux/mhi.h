@@ -794,6 +794,8 @@ void mhi_soc_reset(struct mhi_controller *mhi_cntrl);
 bool mhi_bw_ready(struct mhi_controller *mhi_cntrl);
 /* A READY session can exist without a negotiated BW doorbell. */
 int mhi_bw_session(struct mhi_controller *c, u64 *epoch, bool *has_db);
+/* Identity only, including in M3_FAST. Not a lifetime or access guarantee. */
+bool mhi_bw_session_valid(struct mhi_controller *c, u64 epoch);
 /* Drain before fast suspend. -EBUSY reopens the same queue for progress. */
 int mhi_bw_pause_session(struct mhi_controller *c, u64 epoch, bool require_db);
 int mhi_bw_open_session(struct mhi_controller *c, u64 epoch, bool allow_scale);

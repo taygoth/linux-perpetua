@@ -189,7 +189,9 @@ static int ath12k_core_suspend_wow(struct ath12k_base *ab)
 
 	wiphy_lock(wiphy);
 
-	ath12k_hif_bw_control(ab, ATH12K_BW_PAUSE);
+	ret = ath12k_hif_pm_step(ab, ATH12K_PM_CORE, ATH12K_PM_BEGIN);
+	if (ret)
+		goto unlock;
 	ret = ath12k_mac_wait_tx_complete(ar);
 	if (ret) {
 		ath12k_warn(ab, "failed to wait tx complete: %d\n", ret);
@@ -200,25 +202,39 @@ static int ath12k_core_suspend_wow(struct ath12k_base *ab)
 	if (ret) {
 		ath12k_warn(ab, "failed to enable wow during suspend: %d\n", ret);
 		if (ret == -ETIMEDOUT)
-			goto unlock;
+			goto lost;
 		goto out;
 	}
 
 	ath12k_hif_irq_disable(ab);
 	ath12k_hif_ce_irq_disable(ab);
 
-	ret = ath12k_hif_suspend(ab);
+	ret = ath12k_hif_pm_step(ab, ATH12K_PM_CORE, ATH12K_PM_ENTER);
 	if (ret) {
 		ath12k_warn(ab, "failed to suspend hif: %d\n", ret);
-		ath12k_hif_ce_irq_enable(ab);
-		ath12k_hif_irq_enable(ab);
+		if (ab->hif.bw_retained && (ret == -ENOTRECOVERABLE || ret == -ESTALE))
+			goto lost;
+		if (!ab->hif.bw_retained) {
+			ath12k_hif_ce_irq_enable(ab);
+			ath12k_hif_irq_enable(ab);
+		}
 		if (ath12k_wow_wakeup(ar))
-			goto unlock;
+			goto lost;
 	}
 
 out:
-	if (ret)
-		ath12k_hif_bw_control(ab, ATH12K_BW_RESUME);
+	if (ret) {
+		int err = ath12k_hif_pm_step(ab, ATH12K_PM_CORE, ATH12K_PM_FINISH);
+
+		if (err) {
+			ret = err;
+			goto lost;
+		}
+	}
+	goto unlock;
+lost:
+	if (ab->hif.bw_retained)
+		ath12k_hif_pm_step(ab, ATH12K_PM_CORE, ATH12K_PM_ABORT);
 unlock:
 	wiphy_unlock(wiphy);
 
@@ -231,17 +247,19 @@ static int ath12k_core_resume_wow(struct ath12k_base *ab)
 	int ret;
 
 	/* The firmware crashed while suspended, the reset starts it again */
-	if (test_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags))
+	if (!ab->hif.bw_retained && test_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags))
 		return 0;
 
-	ret = ath12k_hif_resume(ab);
+	ret = ath12k_hif_pm_step(ab, ATH12K_PM_CORE, ATH12K_PM_EXIT);
 	if (ret) {
 		ath12k_warn(ab, "failed to resume hif: %d\n", ret);
 		goto reset;
 	}
 
-	ath12k_hif_ce_irq_enable(ab);
-	ath12k_hif_irq_enable(ab);
+	if (!ab->hif.bw_retained) {
+		ath12k_hif_ce_irq_enable(ab);
+		ath12k_hif_irq_enable(ab);
+	}
 
 	ret = ath12k_wow_wakeup(ar);
 	if (ret) {
@@ -249,11 +267,15 @@ static int ath12k_core_resume_wow(struct ath12k_base *ab)
 		goto reset;
 	}
 
-	ath12k_hif_bw_control(ab, ATH12K_BW_RESUME);
+	ret = ath12k_hif_pm_step(ab, ATH12K_PM_CORE, ATH12K_PM_FINISH);
+	if (ret)
+		goto reset;
 	return 0;
 
 reset:
-	if (!test_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags))
+	if (ab->hif.bw_retained)
+		ath12k_hif_pm_step(ab, ATH12K_PM_CORE, ATH12K_PM_ABORT);
+	else if (!test_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags))
 		ath12k_core_queue_reset(ab);
 
 	return ret;
@@ -1907,13 +1929,14 @@ static void ath12k_core_post_reconfigure_recovery(struct ath12k_base *ab)
 	complete(&ab->driver_recovery);
 }
 
-static void ath12k_core_restart(struct work_struct *work)
+static void ath12k_core_do_restart(struct ath12k_base *ab)
 {
-	struct ath12k_base *ab = container_of(work, struct ath12k_base, restart_work);
 	struct ath12k_hw_group *ag = ab->ag;
 	struct ath12k_hw *ah;
 	int ret, i;
 
+	if (ab->is_reset)
+		ath12k_hal_dump_srng_stats(ab);
 	ret = ath12k_core_reconfigure_on_crash(ab);
 	if (ret) {
 		ath12k_err(ab, "failed to reconfigure driver on crash recovery\n");
@@ -1948,16 +1971,59 @@ exit_restart:
 	complete(&ab->restart_completed);
 }
 
+/* Serialize admission, never hold the lock over a worker or a PM callback. */
+bool ath12k_core_park_recovery(struct ath12k_base *ab)
+{
+	guard(spinlock_irqsave)(&ab->recovery_lock);
+	if (ab->recovery_parked || test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags) ||
+	    test_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags) ||
+	    ab->recovery_active)
+		return false;
+	ab->recovery_parked = true;
+	return true;
+}
+
+void ath12k_core_unpark_recovery(struct ath12k_base *ab)
+{
+	guard(spinlock_irqsave)(&ab->recovery_lock);
+	ab->recovery_parked = false;
+	if (test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags))
+		return;
+	/* A reset supersedes a late FW_READY from the previous transport. */
+	if (ab->reset_deferred)
+		queue_work(ab->workqueue_aux, &ab->reset_work);
+	else if (ab->restart_deferred)
+		queue_work(ab->workqueue, &ab->restart_work);
+	ab->reset_deferred = false;
+	ab->restart_deferred = false;
+}
+
+void ath12k_core_queue_restart(struct ath12k_base *ab)
+{
+	guard(spinlock_irqsave)(&ab->recovery_lock);
+	if (test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags))
+		return;
+	set_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags);
+	if (ab->recovery_parked)
+		ab->restart_deferred = true;
+	else
+		queue_work(ab->workqueue, &ab->restart_work);
+}
+
 /* Reset a firmware that crashed or no longer answers, and restart mac80211 */
 void ath12k_core_queue_reset(struct ath12k_base *ab)
 {
+	guard(spinlock_irqsave)(&ab->recovery_lock);
 	if (test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags))
 		return;
 
 	WRITE_ONCE(ab->reset_queued, jiffies);
 	set_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags);
 	set_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags);
-	queue_work(ab->workqueue_aux, &ab->reset_work);
+	if (ab->recovery_parked)
+		ab->reset_deferred = true;
+	else
+		queue_work(ab->workqueue_aux, &ab->reset_work);
 }
 
 /*
@@ -1971,9 +2037,8 @@ bool ath12k_core_reset_pending(struct ath12k_base *ab)
 				    ATH12K_RESET_TIMEOUT_HZ);
 }
 
-static void ath12k_core_reset(struct work_struct *work)
+static void ath12k_core_do_reset(struct ath12k_base *ab)
 {
-	struct ath12k_base *ab = container_of(work, struct ath12k_base, reset_work);
 	struct ath12k_hw_group *ag = ab->ag;
 	int reset_count, fail_cont_count, i;
 	long time_left;
@@ -2067,6 +2132,41 @@ static void ath12k_core_reset(struct work_struct *work)
 	}
 
 	mutex_unlock(&ag->mutex);
+}
+
+static void ath12k_core_recovery_work(struct ath12k_base *ab, bool reset)
+{
+	{
+		guard(spinlock_irqsave)(&ab->recovery_lock);
+		if (test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags))
+			return;
+		if (ab->recovery_parked) {
+			if (reset)
+				ab->reset_deferred = true;
+			else
+				ab->restart_deferred = true;
+			return;
+		}
+		ab->recovery_active++;
+	}
+
+	if (reset)
+		ath12k_core_do_reset(ab);
+	else
+		ath12k_core_do_restart(ab);
+
+	guard(spinlock_irqsave)(&ab->recovery_lock);
+	ab->recovery_active--;
+}
+
+static void ath12k_core_reset(struct work_struct *work)
+{
+	ath12k_core_recovery_work(container_of(work, struct ath12k_base, reset_work), true);
+}
+
+static void ath12k_core_restart(struct work_struct *work)
+{
+	ath12k_core_recovery_work(container_of(work, struct ath12k_base, restart_work), false);
 }
 
 enum ath12k_qmi_mem_mode ath12k_core_get_memory_mode(struct ath12k_base *ab)
@@ -2585,6 +2685,7 @@ struct ath12k_base *ath12k_core_alloc(struct device *dev, size_t priv_size,
 
 	mutex_init(&ab->core_lock);
 	spin_lock_init(&ab->base_lock);
+	spin_lock_init(&ab->recovery_lock);
 	init_completion(&ab->reset_complete);
 
 	init_waitqueue_head(&ab->peer_mapping_wq);

@@ -969,6 +969,183 @@ static void ath12k_pci_free_region(struct ath12k_pci *ab_pci)
 		pci_disable_device(pci_dev);
 }
 
+static int ath12k_pci_pm_cancel(struct ath12k_pci *p)
+{
+	int ret;
+
+	lockdep_assert_held(&p->bw_lock);
+	if (!p->bw_cookie)
+		return 0;
+	ret = pcie_bw_cancel(p->pdev, p->bw_cookie);
+	if (ret && ret != -ESTALE)
+		return ret;
+	p->bw_cookie = 0;
+	p->cancel_pending = false;
+	return 0;
+}
+
+static bool ath12k_pci_pm_live(struct ath12k_pci *p)
+{
+	struct ath12k_base *ab = p->ab;
+
+	return p->bw_started && !p->bw_removed && p->mhi_ctrl &&
+	       !test_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags) &&
+	       !test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags) &&
+	       !test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags) &&
+	       mhi_bw_session_valid(p->mhi_ctrl, p->bw_epoch);
+}
+
+/* Successful CANCEL consumes a reference, not proof of PCI accessibility. */
+static int ath12k_pci_pm_restore(struct ath12k_pci *p)
+{
+	int attempt, ret;
+
+	lockdep_assert_held(&p->bw_lock);
+	if (!p->bw_cookie)
+		return -ESTALE;
+	for (attempt = 0; ; attempt++) {
+		ret = pcie_bw_restore(p->pdev, p->bw_cookie);
+		if (ret != -EDEADLK || attempt == 2)
+			break;
+		/* No dispatch. Keep ownership, never wait on the RP mutex. */
+		usleep_range(1000, 2000);
+	}
+	if (!ret) {
+		p->bw_cookie = 0;
+		p->cancel_pending = false;
+		WRITE_ONCE(p->link_unconfirmed, false);
+	}
+	return ret;
+}
+
+static void ath12k_pci_pm_release(struct ath12k_pci *p)
+{
+	p->bw_entered = false;
+	p->bw_owner = ATH12K_PM_NONE;
+	ath12k_core_unpark_recovery(p->ab);
+}
+
+/* bw_lock drains each PM step. The recovery gate spans the entire cycle. */
+static int ath12k_pci_pm_transition(struct ath12k_pci *p, enum ath12k_pm_owner owner,
+				    enum ath12k_pm_action action)
+{
+	struct ath12k_base *ab = p->ab;
+	int ret;
+
+	lockdep_assert_held(&p->bw_lock);
+	if (!owner || p->bw_removed || !p->mhi_ctrl)
+		return -ESTALE;
+	if (action == ATH12K_PM_BEGIN) {
+		if (p->bw_owner || p->bw_cookie || p->link_unconfirmed ||
+		    !ab->suspend_keeps_link_always || !ath12k_core_park_recovery(ab))
+			return -EBUSY;
+		p->bw_owner = owner;
+		if (!ath12k_pci_pm_live(p))
+			goto recover;
+		ret = mhi_bw_pause_session(p->mhi_ctrl, p->bw_epoch, p->bw_has_db);
+		if (!ath12k_pci_pm_live(p))
+			goto recover;
+		if (ret == -EBUSY) {
+			ath12k_pci_pm_release(p);
+			return ret;
+		}
+		if (ret)
+			goto recover;
+		p->bw_paused = true;
+		return 0;
+	}
+	if (p->bw_owner != owner)
+		return -ESTALE;
+	if (action == ATH12K_PM_ABORT && p->link_unconfirmed && !p->bw_cookie)
+		return -ENOTRECOVERABLE;
+
+	/* Reclaim the PCI reservation even when the firmware died in sleep. */
+	if (action == ATH12K_PM_EXIT) {
+		if (ath12k_pci_pm_restore(p)) {
+			WRITE_ONCE(p->link_unconfirmed, true);
+			goto recover;
+		}
+		if (!ath12k_pci_pm_live(p) || ath12k_mhi_resume(p) ||
+		    !ath12k_pci_pm_live(p))
+			goto recover;
+		return 0;
+	}
+	if (action == ATH12K_PM_ABORT || !p->bw_paused || !ath12k_pci_pm_live(p))
+		goto recover;
+	if (action == ATH12K_PM_ENTER) {
+		if (p->bw_cookie || p->bw_entered)
+			goto recover;
+		p->bw_entered = true;
+		ret = ath12k_mhi_suspend(p);
+		if (!ath12k_pci_pm_live(p))
+			goto recover;
+		if (ret == -EBUSY || ret == -EAGAIN)
+			return ret;
+		if (ret)
+			goto recover;
+
+		ret = pcie_bw_limit(p->pdev, &p->bw_cookie);
+		if (!ret && p->bw_cookie) {
+			WRITE_ONCE(p->link_unconfirmed, true);
+			if (ath12k_pci_pm_live(p))
+				return 0;
+			/* No system resume follows a failed suspend callback. */
+			ath12k_pci_pm_restore(p);
+			goto recover;
+		}
+		if (!ret || p->bw_cookie || ret == -ENOTRECOVERABLE || ret == -ESTALE) {
+			WRITE_ONCE(p->link_unconfirmed, true);
+			goto recover;
+		}
+		if (!ath12k_pci_pm_live(p) || ath12k_mhi_resume(p) || !ath12k_pci_pm_live(p))
+			goto recover;
+		return ret;
+	}
+	if (action != ATH12K_PM_FINISH || p->bw_cookie || p->link_unconfirmed)
+		return -EBUSY;
+	ret = mhi_bw_open_session(p->mhi_ctrl, p->bw_epoch, p->bw_enabled);
+	if (ret || !ath12k_pci_pm_live(p))
+		goto recover;
+	p->bw_paused = false;
+	ath12k_pci_pm_release(p);
+	return 0;
+
+recover:
+	/* A successful MAC reservation can outlive PCI .complete(). */
+	p->cancel_pending = !!p->bw_cookie;
+	if (p->cancel_pending && (action == ATH12K_PM_EXIT || action == ATH12K_PM_ENTER))
+		ath12k_pci_pm_cancel(p);
+	/* No worker can enter between the failure and the access decision. */
+	ath12k_core_queue_reset(ab);
+	if (!p->link_unconfirmed && !p->bw_cookie)
+		ath12k_pci_pm_release(p);
+	return -ENOTRECOVERABLE;
+}
+
+static int ath12k_pci_pm_step(struct ath12k_base *ab, enum ath12k_pm_owner owner,
+			      enum ath12k_pm_action action)
+{
+	struct ath12k_pci *p = ath12k_pci_priv(ab);
+	int ret;
+
+	if (!ab->hif.bw_retained)
+		return -EOPNOTSUPP;
+	guard(mutex)(&p->bw_lock);
+	ret = ath12k_pci_pm_transition(p, owner, action);
+	/* Serialize IRQ admission with STOP, not just MHI resume. */
+	if ((action == ATH12K_PM_EXIT && !ret) ||
+	    (action == ATH12K_PM_ENTER && ret && ret != -ENOTRECOVERABLE &&
+	     ret != -ESTALE && p->bw_owner == owner && !p->link_unconfirmed)) {
+		if (!ath12k_pci_pm_live(p)) {
+			ath12k_pci_pm_transition(p, owner, ATH12K_PM_ABORT);
+			return -ENOTRECOVERABLE;
+		}
+		ath12k_hif_ce_irq_enable(ab);
+		ath12k_hif_irq_enable(ab);
+	}
+	return ret;
+}
+
 static bool ath12k_pci_bw_control(struct ath12k_base *ab, enum ath12k_bw_op op)
 {
 	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
@@ -983,10 +1160,20 @@ static bool ath12k_pci_bw_control(struct ath12k_base *ab, enum ath12k_bw_op op)
 
 	switch (op) {
 	case ATH12K_BW_PREPARE:
+		if (ab_pci->bw_capable &&
+		    (ab_pci->link_unconfirmed || ab_pci->bw_owner ||
+		     ath12k_pci_pm_cancel(ab_pci) ||
+		     mhi_bw_session(ab_pci->mhi_ctrl, &ab_pci->bw_epoch,
+				    &ab_pci->bw_has_db)))
+			break;
 		ab_pci->bw_prepared = true;
+		enabled = true;
 		break;
 	case ATH12K_BW_START:
 	case ATH12K_BW_RESUME:
+		if (ab_pci->bw_owner || ab_pci->bw_cookie ||
+		    (ab->hif.bw_retained && op == ATH12K_BW_RESUME))
+			break;
 		/* Only HIF start permits negotiation; WoW can only restore it. */
 		if (op == ATH12K_BW_START ? !ab_pci->bw_prepared : !ab_pci->bw_started)
 			break;
@@ -1002,7 +1189,11 @@ static bool ath12k_pci_bw_control(struct ath12k_base *ab, enum ath12k_bw_op op)
 			    pcie_bw_scale_ready(ab_pci->pdev)));
 
 		/* READY may already have attracted a request. Don't strand it. */
-		ab_pci->bw_started = mhi_bw_resume(ab_pci->mhi_ctrl, enabled);
+		if (ab_pci->bw_capable)
+			ab_pci->bw_started = !mhi_bw_open_session(ab_pci->mhi_ctrl,
+							     ab_pci->bw_epoch, enabled);
+		else
+			ab_pci->bw_started = mhi_bw_resume(ab_pci->mhi_ctrl, enabled);
 		enabled = enabled && ab_pci->bw_started;
 		ab_pci->bw_enabled = enabled;
 		break;
@@ -1016,6 +1207,11 @@ static bool ath12k_pci_bw_control(struct ath12k_base *ab, enum ath12k_bw_op op)
 		ab_pci->bw_paused = false;
 		ab_pci->bw_prepared = false;
 		mhi_bw_stop(ab_pci->mhi_ctrl);
+		/* STOP cannot destroy the only proof of a pending host handoff. */
+		if (ab_pci->bw_owner && !ab_pci->bw_removed)
+			break;
+		if (ath12k_pci_pm_cancel(ab_pci))
+			ath12k_warn(ab, "failed to release retained link\n");
 		break;
 	case ATH12K_BW_PAUSE:
 		ab_pci->bw_paused = true;
@@ -1311,7 +1507,8 @@ void ath12k_pci_stop(struct ath12k_base *ab)
 
 	ath12k_pci_bw_control(ab, ATH12K_BW_STOP);
 
-	if (!test_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags))
+	if (READ_ONCE(ab_pci->link_unconfirmed) ||
+	    !test_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags))
 		return;
 
 	ath12k_pci_ce_irq_disable_sync(ab);
@@ -1322,6 +1519,8 @@ int ath12k_pci_start(struct ath12k_base *ab)
 {
 	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
 
+	if (!ath12k_pci_bw_control(ab, ATH12K_BW_PREPARE) && ab_pci->bw_capable)
+		return -ESTALE;
 	set_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags);
 
 	if (test_bit(ATH12K_PCI_FLAG_MULTI_MSI_VECTORS, &ab_pci->flags))
@@ -1329,7 +1528,6 @@ int ath12k_pci_start(struct ath12k_base *ab)
 	else
 		ath12k_info(ab, "leaving PCI ASPM disabled to avoid MHI M2 problems\n");
 
-	ath12k_pci_bw_control(ab, ATH12K_BW_PREPARE);
 	ath12k_pci_ce_irqs_enable(ab);
 	ath12k_ce_rx_post_buf(ab);
 
@@ -1512,6 +1710,8 @@ static void ath12k_pci_coredump_download(struct ath12k_base *ab)
 	void *buf;
 	u32 dump_seg_sz[FW_CRASH_DUMP_TYPE_MAX] = {};
 
+	if (READ_ONCE(ab_pci->link_unconfirmed))
+		return;
 	ath12k_mhi_coredump(mhi_ctrl, false);
 
 	len = ath12k_pci_coredump_calculate_size(ab, dump_seg_sz);
@@ -1615,6 +1815,8 @@ int ath12k_pci_power_up(struct ath12k_base *ab)
 	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
 	int ret;
 
+	if (READ_ONCE(ab_pci->link_unconfirmed))
+		return -EHOSTDOWN;
 	ath12k_pci_bw_control(ab, ATH12K_BW_STOP);
 
 	ab_pci->register_window = 0;
@@ -1647,9 +1849,12 @@ void ath12k_pci_power_down(struct ath12k_base *ab, bool is_suspend)
 {
 	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
 
+	if (READ_ONCE(ab_pci->link_unconfirmed))
+		return;
 	ath12k_pci_bw_control(ab, ATH12K_BW_STOP);
 
-	if (!test_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags))
+	if (READ_ONCE(ab_pci->link_unconfirmed) ||
+	    !test_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags))
 		return;
 
 	/* restore aspm in case firmware bootup fails */
@@ -1671,6 +1876,7 @@ void ath12k_pci_power_down(struct ath12k_base *ab, bool is_suspend)
 
 static const struct ath12k_hif_ops ath12k_pci_hif_ops = {
 	.bw_control = ath12k_pci_bw_control,
+	.pm_step = ath12k_pci_pm_step,
 	.bw_configure = ath12k_pci_bw_configure,
 	.start = ath12k_pci_start,
 	.stop = ath12k_pci_stop,
@@ -1720,9 +1926,14 @@ static int ath12k_pci_pm_prepare(struct device *dev)
 {
 	struct ath12k_base *ab = dev_get_drvdata(dev);
 	struct pci_host_bridge *host = pci_find_host_bridge(to_pci_dev(dev)->bus);
+	struct ath12k_pci *p = ath12k_pci_priv(ab);
 
+	guard(mutex)(&p->bw_lock);
+	if (p->link_unconfirmed || p->bw_owner || p->bw_cookie)
+		return -EBUSY;
 	ab->suspend_keeps_link = host->suspend_keeps_link;
 	ab->suspend_keeps_link_always = host->suspend_keeps_link_always;
+	ab->hif.bw_retained = p->bw_capable && ab->suspend_keeps_link_always;
 	ab->suspend_drops_link = !host->suspend_keeps_link &&
 				 dev_of_node(host->dev.parent);
 
@@ -1751,9 +1962,9 @@ static int ath12k_pci_probe(struct pci_dev *pdev,
 	ab->hif.ops = &ath12k_pci_hif_ops;
 	ab->fw_mode = ATH12K_QMI_FIRMWARE_MODE_NORMAL;
 	pci_set_drvdata(pdev, ab);
-	ath12k_pci_pm_prepare(ab->dev);
 	spin_lock_init(&ab_pci->window_lock);
 	mutex_init(&ab_pci->bw_lock);
+	ath12k_pci_pm_prepare(ab->dev);
 
 	ret = ath12k_pci_claim(ab_pci, pdev);
 	if (ret) {
@@ -1896,11 +2107,23 @@ err_free_core:
 	return ret;
 }
 
+static void ath12k_pci_drain_recovery(struct ath12k_base *ab)
+{
+	{
+		guard(spinlock_irqsave)(&ab->recovery_lock);
+		set_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags);
+	}
+	cancel_work_sync(&ab->reset_work);
+	cancel_work_sync(&ab->restart_work);
+	cancel_work_sync(&ab->dump_work);
+}
+
 static void ath12k_pci_remove(struct pci_dev *pdev)
 {
 	struct ath12k_base *ab = pci_get_drvdata(pdev);
 	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
 
+	ath12k_pci_drain_recovery(ab);
 	ath12k_pci_bw_control(ab, ATH12K_BW_REMOVE);
 
 	ath12k_pci_set_irq_affinity_hint(ab_pci, NULL);
@@ -1910,10 +2133,6 @@ static void ath12k_pci_remove(struct pci_dev *pdev)
 		goto qmi_fail;
 	}
 
-	set_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags);
-
-	cancel_work_sync(&ab->reset_work);
-	cancel_work_sync(&ab->dump_work);
 	ath12k_core_hw_group_cleanup(ab->ag);
 
 qmi_fail:
@@ -1959,6 +2178,7 @@ static void ath12k_pci_shutdown(struct pci_dev *pdev)
 	struct ath12k_base *ab = pci_get_drvdata(pdev);
 	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
 
+	ath12k_pci_drain_recovery(ab);
 	ath12k_pci_bw_control(ab, ATH12K_BW_REMOVE);
 
 	ath12k_pci_set_irq_affinity_hint(ab_pci, NULL);
@@ -2003,9 +2223,19 @@ static __maybe_unused int ath12k_pci_pm_suspend_late(struct device *dev)
 	 * stays in D0, as on the vendor stack: saving the state keeps the PCI
 	 * core from putting it and its root port into D3hot.
 	 */
-	if (!ret && (ath12k_wow_d0 >= 0 ? ath12k_wow_d0 : ab->suspend_keeps_link) && /* DRV-DEBUG */
-	    ath12k_core_wow_suspended(ab))
+	if (!ret && ab->hif.bw_retained) {
+		struct ath12k_pci *p = ath12k_pci_priv(ab);
+
+		guard(mutex)(&p->bw_lock);
+		if (!p->bw_owner || !p->bw_cookie || !ath12k_pci_pm_live(p))
+			return -EBUSY;
+		ret = pci_save_state(p->pdev);
+		if (ret)
+			p->pdev->state_saved = false;
+	} else if (!ret && (ath12k_wow_d0 >= 0 ? ath12k_wow_d0 : ab->suspend_keeps_link) &&
+		   ath12k_core_wow_suspended(ab)) {
 		pci_save_state(to_pci_dev(dev));
+	}
 
 	return ret;
 }
@@ -2022,7 +2252,21 @@ static __maybe_unused int ath12k_pci_pm_resume_early(struct device *dev)
 	return ret;
 }
 
+/* Retry only an abandoned reservation, never a pending MAC resume. */
+static void ath12k_pci_pm_complete(struct device *dev)
+{
+	struct ath12k_base *ab = dev_get_drvdata(dev);
+	struct ath12k_pci *p = ath12k_pci_priv(ab);
+
+	guard(mutex)(&p->bw_lock);
+	if (!p->cancel_pending)
+		return;
+	if (ath12k_pci_pm_cancel(p))
+		ath12k_warn(ab, "retained reservation remains pending\n");
+}
+
 static const struct dev_pm_ops __maybe_unused ath12k_pci_pm_ops = {
+	.complete = ath12k_pci_pm_complete,
 	.prepare = ath12k_pci_pm_prepare,
 	SET_SYSTEM_SLEEP_PM_OPS(ath12k_pci_pm_suspend,
 				ath12k_pci_pm_resume)

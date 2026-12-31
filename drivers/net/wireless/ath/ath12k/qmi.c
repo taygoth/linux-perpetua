@@ -4594,11 +4594,7 @@ static void ath12k_qmi_driver_event_work(struct work_struct *work)
 		case ATH12K_QMI_EVENT_FW_READY:
 			clear_bit(ATH12K_FLAG_QMI_FAIL, &ab->dev_flags);
 			if (test_bit(ATH12K_FLAG_QMI_FW_READY_COMPLETE, &ab->dev_flags)) {
-				if (ab->is_reset)
-					ath12k_hal_dump_srng_stats(ab);
-
-				set_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags);
-				queue_work(ab->workqueue, &ab->restart_work);
+				ath12k_core_queue_restart(ab);
 				break;
 			}
 

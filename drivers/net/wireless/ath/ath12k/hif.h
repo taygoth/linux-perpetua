@@ -18,7 +18,23 @@ enum ath12k_bw_op {
 	ATH12K_BW_REMOVE,
 };
 
+enum ath12k_pm_owner {
+	ATH12K_PM_NONE,
+	ATH12K_PM_CORE,
+	ATH12K_PM_MAC,
+};
+
+enum ath12k_pm_action {
+	ATH12K_PM_BEGIN,
+	ATH12K_PM_ENTER,
+	ATH12K_PM_EXIT,
+	ATH12K_PM_FINISH,
+	ATH12K_PM_ABORT,
+};
+
 struct ath12k_hif_ops {
+	int (*pm_step)(struct ath12k_base *ab, enum ath12k_pm_owner owner,
+		       enum ath12k_pm_action action);
 	void (*bw_configure)(struct ath12k *ar);
 	bool (*bw_control)(struct ath12k_base *ab, enum ath12k_bw_op op);
 	u32 (*read32)(struct ath12k_base *ab, u32 address);
@@ -131,6 +147,30 @@ static inline int ath12k_hif_resume(struct ath12k_base *ab)
 		return ab->hif.ops->resume(ab);
 
 	return 0;
+}
+
+static inline int ath12k_hif_pm_step(struct ath12k_base *ab, enum ath12k_pm_owner owner,
+				     enum ath12k_pm_action action)
+{
+	if (ab->hif.bw_retained)
+		return ab->hif.ops->pm_step(ab, owner, action);
+
+	switch (action) {
+	case ATH12K_PM_BEGIN:
+		ath12k_hif_bw_control(ab, ATH12K_BW_PAUSE);
+		return 0;
+	case ATH12K_PM_ENTER:
+		return ath12k_hif_suspend(ab);
+	case ATH12K_PM_EXIT:
+		return ath12k_hif_resume(ab);
+	case ATH12K_PM_ABORT:
+		return 0;
+	case ATH12K_PM_FINISH:
+		ath12k_hif_bw_control(ab, ATH12K_BW_RESUME);
+		return 0;
+	default:
+		return -EINVAL;
+	}
 }
 
 static inline int ath12k_hif_start(struct ath12k_base *ab)
