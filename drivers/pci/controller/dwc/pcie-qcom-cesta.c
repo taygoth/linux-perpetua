@@ -77,6 +77,34 @@ enum qcom_cesta_state {
 	CESTA_BROKEN,
 };
 
+/* Last software vote operation, not a measurement of domain power. */
+enum qcom_cesta_vote {
+	CESTA_SW,
+	CESTA_HW,
+	CESTA_SW_REQUESTED,	/* setter not known to have succeeded */
+	CESTA_SW_UNVERIFIED,	/* setter succeeded, ON not confirmed */
+};
+
+/**
+ * struct qcom_cesta_handoff - steps to unwind on abort or reclaim
+ * @routed: wake routing attempted
+ * @mapped: L1SS map acknowledged
+ * @clks_off: host clocks released
+ * @bw_off: ST0 bandwidth withdrawn
+ * @mem_off: memory path disable attempted
+ * @cpu_off: CPU path disable attempted
+ * @opp_off: OPP release attempted
+ */
+struct qcom_cesta_handoff {
+	bool routed;
+	bool mapped;
+	bool clks_off;
+	bool bw_off;
+	bool mem_off;
+	bool cpu_off;
+	bool opp_off;
+};
+
 /**
  * struct qcom_cesta - PCIe state manager state
  * @data: SoC program
@@ -89,15 +117,8 @@ enum qcom_cesta_state {
  * @pending_bank: outstanding start or discharge bank, zero otherwise
  * @child: pinned downstream bus while config is blocked
  * @lnksta: link status offset saved before handoff
- * @hwmode: core vote withdrawn across keep-link sleeps
- * @return_pending: software vote requested but not yet confirmed
- * @routed: wake routing attempted
- * @mapped: L1SS map acknowledged
- * @clks_off: host clocks released
- * @bw_off: ST0 bandwidth withdrawn
- * @mem_off: memory path disable attempted
- * @cpu_off: CPU path disable attempted
- * @opp_off: OPP release attempted
+ * @vote: core vote tracked separately from the SM lifetime
+ * @handoff: progress retained across system sleep
  */
 struct qcom_cesta {
 	const struct qcom_cesta_data *data;
@@ -110,15 +131,8 @@ struct qcom_cesta {
 	unsigned int pending_bank;
 	struct pci_bus *child;
 	u16 lnksta;
-	bool hwmode;
-	bool return_pending;
-	bool routed;
-	bool mapped;
-	bool clks_off;
-	bool bw_off;
-	bool mem_off;
-	bool cpu_off;
-	bool opp_off;
+	enum qcom_cesta_vote vote;
+	struct qcom_cesta_handoff handoff;
 };
 
 const struct qcom_cesta_data qcom_cesta_kaanapali = {
@@ -227,6 +241,16 @@ int qcom_cesta_probe(struct platform_device *pdev, struct qcom_pcie *pcie,
 static u32 qcom_cesta_perf(struct qcom_pcie *pcie)
 {
 	return CRM_PERF_GEN(pcie->pci->max_link_speed);
+}
+
+static bool qcom_cesta_return_pending(const struct qcom_cesta *cesta)
+{
+	return cesta->vote == CESTA_SW_REQUESTED || cesta->vote == CESTA_SW_UNVERIFIED;
+}
+
+static bool qcom_cesta_hwmode(const struct qcom_cesta *cesta)
+{
+	return cesta->vote == CESTA_HW || cesta->vote == CESTA_SW_REQUESTED;
 }
 
 static bool qcom_cesta_pending(const struct qcom_cesta *cesta)
@@ -361,21 +385,23 @@ int qcom_cesta_take_core(struct qcom_pcie *pcie)
 		return -EBUSY;
 	if (qcom_cesta_pending(cesta))
 		return qcom_cesta_stop(pcie);
-	if (!cesta->hwmode && !cesta->return_pending)
+	if (cesta->vote == CESTA_SW)
 		return 0;
 
 	ret = crm_hw_check_d0(cesta->crm, cesta->perf);
 	if (ret)
 		return ret;
 
-	cesta->return_pending = true;
+	/* A retry after an ON check failed must not imply HW ownership. */
+	if (cesta->vote == CESTA_HW)
+		cesta->vote = CESTA_SW_REQUESTED;
 	ret = dev_pm_genpd_set_hwmode(dev, false);
 	if (ret)
 		return ret;
-	cesta->hwmode = false;
+	cesta->vote = CESTA_SW_UNVERIFIED;
 	ret = dev_pm_genpd_check_hwmode_on(dev, false);
 	if (!ret)
-		cesta->return_pending = false;
+		cesta->vote = CESTA_SW;
 	return ret;
 }
 
@@ -521,7 +547,7 @@ static int qcom_cesta_fail(struct qcom_pcie *pcie, int error)
 	}
 	if (pcie->global_irq)
 		disable_irq_nosync(pcie->global_irq);
-	if (cesta->routed && qcom_cesta_route_wake(pcie, false))
+	if (cesta->handoff.routed && qcom_cesta_route_wake(pcie, false))
 		dev_err(dev, "Failed to release CLKREQ wake route\n");
 	dev_err(dev, "CESTA: host access not confirmed: %d\n", error);
 	return error;
@@ -584,7 +610,7 @@ static int qcom_cesta_confirm(struct qcom_pcie *pcie)
 	if (ret)
 		return ret;
 
-	return dev_pm_genpd_check_hwmode_on(pcie->pci->dev, cesta->hwmode);
+	return dev_pm_genpd_check_hwmode_on(pcie->pci->dev, qcom_cesta_hwmode(cesta));
 }
 
 /* Restore only the resources that entry attempted to release. */
@@ -596,35 +622,35 @@ static int qcom_cesta_reclaim(struct qcom_pcie *pcie, bool abort)
 	u16 status;
 	int ret;
 
-	if (cesta->opp_off) {
+	if (cesta->handoff.opp_off) {
 		ret = qcom_pcie_set_max_opp(dev);
 		if (ret)
 			goto fail;
-		cesta->opp_off = false;
+		cesta->handoff.opp_off = false;
 	}
-	if (cesta->cpu_off) {
+	if (cesta->handoff.cpu_off) {
 		ret = icc_enable(pcie->icc_cpu);
 		if (ret)
 			goto fail;
-		cesta->cpu_off = false;
+		cesta->handoff.cpu_off = false;
 	}
-	if (cesta->mem_off) {
+	if (cesta->handoff.mem_off) {
 		ret = icc_enable(pcie->icc_mem);
 		if (ret)
 			goto fail;
-		cesta->mem_off = false;
+		cesta->handoff.mem_off = false;
 	}
-	if (cesta->bw_off) {
+	if (cesta->handoff.bw_off) {
 		ret = qcom_cesta_step(pcie, CRM_EXIT_BW, NULL);
 		if (ret)
 			goto fail;
-		cesta->bw_off = false;
+		cesta->handoff.bw_off = false;
 	}
-	if (cesta->mapped) {
+	if (cesta->handoff.mapped) {
 		ret = qcom_cesta_step(pcie, CRM_EXIT_D0, NULL);
 		if (ret)
 			goto fail;
-		cesta->mapped = false;
+		cesta->handoff.mapped = false;
 	} else {
 		ret = crm_hw_check_d0(cesta->crm, cesta->perf);
 		if (ret)
@@ -633,11 +659,11 @@ static int qcom_cesta_reclaim(struct qcom_pcie *pcie, bool abort)
 	ret = dev_pm_genpd_check_hwmode_on(dev, true);
 	if (ret)
 		goto fail;
-	if (cesta->clks_off) {
+	if (cesta->handoff.clks_off) {
 		ret = clk_bulk_prepare_enable(res->num_clks, res->clks);
 		if (ret)
 			goto fail;
-		cesta->clks_off = false;
+		cesta->handoff.clks_off = false;
 	}
 	ret = qcom_cesta_notify(pcie, abort ? PHY_PCIE_CESTA_ABORT : PHY_PCIE_CESTA_EXIT);
 	if (ret) {
@@ -654,7 +680,7 @@ static int qcom_cesta_reclaim(struct qcom_pcie *pcie, bool abort)
 	ret = qcom_cesta_route_wake(pcie, false);
 	if (ret)
 		goto fail;
-	cesta->routed = false;
+	cesta->handoff.routed = false;
 	ret = qcom_cesta_wait_link(pcie, &status);
 	if (ret)
 		goto fail;
@@ -688,7 +714,7 @@ static int qcom_cesta_suspend(struct qcom_pcie *pcie)
 	}
 
 	qcom_cesta_set_l1ss_timer(pcie, true);
-	cesta->routed = true;
+	cesta->handoff.routed = true;
 	ret = qcom_cesta_route_wake(pcie, true);
 	if (ret)
 		goto abort;
@@ -696,28 +722,28 @@ static int qcom_cesta_suspend(struct qcom_pcie *pcie)
 	ret = qcom_cesta_step(pcie, CRM_ENTER_MAP, &stage);
 	if (ret)
 		goto entry_error;
-	cesta->mapped = true;
+	cesta->handoff.mapped = true;
 	clk_bulk_disable_unprepare(res->num_clks, res->clks);
-	cesta->clks_off = true;
+	cesta->handoff.clks_off = true;
 	ret = qcom_cesta_notify(pcie, PHY_PCIE_CESTA_ENTER);
 	if (ret)
 		goto abort;
 	ret = qcom_cesta_step(pcie, CRM_ENTER_BW, &stage);
 	if (ret)
 		goto entry_error;
-	cesta->bw_off = true;
+	cesta->handoff.bw_off = true;
 
 	/* ICC changes its enable flag even if applying bandwidth fails. */
-	cesta->mem_off = true;
+	cesta->handoff.mem_off = true;
 	ret = icc_disable(pcie->icc_mem);
 	if (ret)
 		goto abort;
-	cesta->cpu_off = true;
+	cesta->handoff.cpu_off = true;
 	ret = icc_disable(pcie->icc_cpu);
 	if (ret)
 		goto abort;
 	if (pcie->use_pm_opp) {
-		cesta->opp_off = true;
+		cesta->handoff.opp_off = true;
 		ret = dev_pm_opp_set_opp(dev, NULL);
 		if (ret)
 			goto abort;
@@ -784,13 +810,13 @@ static int qcom_cesta_begin(struct qcom_pcie *pcie)
 	struct qcom_cesta *cesta = pcie->cesta;
 	int ret;
 
-	if (cesta->hwmode)
+	if (qcom_cesta_hwmode(cesta))
 		return 0;
 
 	ret = dev_pm_genpd_set_hwmode(pcie->pci->dev, true);
 	if (ret)
 		return ret;
-	cesta->hwmode = true;
+	cesta->vote = CESTA_HW;
 
 	/* Never force a software vote if the new owner cannot confirm D0. */
 	return qcom_cesta_confirm(pcie);
@@ -816,7 +842,7 @@ int qcom_cesta_suspend_noirq(struct qcom_pcie *pcie)
 
 	if (cesta->state == CESTA_BROKEN)
 		return -EIO;
-	if (cesta->return_pending) {
+	if (qcom_cesta_return_pending(cesta)) {
 		ret = qcom_cesta_take_core(pcie);
 		if (ret)
 			return ret;
@@ -895,7 +921,8 @@ bool qcom_cesta_held(const struct qcom_cesta *cesta)
 bool qcom_cesta_speed_available(const struct qcom_cesta *cesta)
 {
 	return !cesta || !(qcom_cesta_broken(cesta) || qcom_cesta_held(cesta) ||
-			   cesta->child || qcom_cesta_pending(cesta) || cesta->return_pending);
+			   cesta->child || qcom_cesta_pending(cesta) ||
+			   qcom_cesta_return_pending(cesta));
 }
 
 int qcom_cesta_check_speed(struct qcom_pcie *pcie)
