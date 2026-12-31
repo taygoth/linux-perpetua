@@ -66,6 +66,17 @@ struct qcom_cesta_data {
 	u32 max_link_speed;
 };
 
+/* The SM lifetime is independent of the current GDSC vote. */
+enum qcom_cesta_state {
+	CESTA_INIT,
+	CESTA_START_PENDING,
+	CESTA_OFF_PENDING,
+	CESTA_ACTIVE,
+	CESTA_HELD,
+	CESTA_RELEASED,
+	CESTA_BROKEN,
+};
+
 /**
  * struct qcom_cesta - PCIe state manager state
  * @data: SoC program
@@ -74,12 +85,8 @@ struct qcom_cesta_data {
  * @pdc: PCIe PDC
  * @tlmm: pin controller of the CLKREQ# line
  * @perf: performance level CESTA runs the controller at while active
- * @start_pending: bank requested before a start timeout, zero if none
- * @off_pending: discharge requested after a late start ACK, awaiting ACK
- * @running: CESTA owns the controller resources
- * @held: CESTA holds the link through system suspend
- * @released: start declined before publication or OFF acknowledged; no restart
- * @broken: host access cannot be restored safely
+ * @state: INIT until startup, RELEASED once startup is permanently disabled
+ * @pending_bank: outstanding start or discharge bank, zero otherwise
  * @child: pinned downstream bus while config is blocked
  * @lnksta: link status offset saved before handoff
  * @hwmode: core vote withdrawn across keep-link sleeps
@@ -99,12 +106,8 @@ struct qcom_cesta {
 	struct regmap *pdc;
 	struct device *tlmm;
 	u32 perf;
-	unsigned int start_pending;
-	unsigned int off_pending;
-	bool running;
-	bool held;
-	bool released;
-	bool broken;
+	enum qcom_cesta_state state;
+	unsigned int pending_bank;
 	struct pci_bus *child;
 	u16 lnksta;
 	bool hwmode;
@@ -226,6 +229,18 @@ static u32 qcom_cesta_perf(struct qcom_pcie *pcie)
 	return CRM_PERF_GEN(pcie->pci->max_link_speed);
 }
 
+static bool qcom_cesta_pending(const struct qcom_cesta *cesta)
+{
+	return cesta->state == CESTA_START_PENDING || cesta->state == CESTA_OFF_PENDING;
+}
+
+/* BROKEN fences access but does not undo a completed SM start. */
+static bool qcom_cesta_started(const struct qcom_cesta *cesta)
+{
+	return cesta->state == CESTA_ACTIVE || cesta->state == CESTA_HELD ||
+	       cesta->state == CESTA_BROKEN;
+}
+
 /* Hand the controller resources to CESTA once the link is up */
 static void qcom_cesta_start(struct qcom_pcie *pcie)
 {
@@ -241,14 +256,17 @@ static void qcom_cesta_start(struct qcom_pcie *pcie)
 
 	ret = crm_hw_vote_result(cesta->crm, cesta->perf, cesta->perf, 0, &result);
 	if (ret) {
-		if (result.stage == CRM_REQUESTED)
-			cesta->start_pending = result.target;
+		if (result.stage == CRM_REQUESTED) {
+			cesta->pending_bank = result.target;
+			cesta->state = CESTA_START_PENDING;
+		} else {
+			cesta->state = CESTA_RELEASED;
+		}
 
 		/*
 		 * Endpoint drivers that probe from now on must not count on
 		 * the link being kept through suspend.
 		 */
-		cesta->released = !cesta->start_pending;
 		pci->pp.bridge->suspend_keeps_link = 0;
 		pci->pp.bridge->suspend_keeps_link_always = 0;
 		dev_warn(pci->dev, "CESTA not started: stage %u target %#x busy %#x: %d\n",
@@ -269,7 +287,7 @@ static void qcom_cesta_start(struct qcom_pcie *pcie)
 	writel(val | CESTA_CLKREQ_SEL | CESTA_L1SUB_TIMEOUT_EN,
 	       pcie->parf + PARF_CESTA_CFG);
 
-	cesta->running = true;
+	cesta->state = CESTA_ACTIVE;
 }
 
 /* Software still owns the RC. Drain both switches before any teardown. */
@@ -278,24 +296,24 @@ static int qcom_cesta_discharge(struct qcom_cesta *cesta)
 	struct crm_result result;
 	int ret;
 
-	if (cesta->off_pending) {
-		ret = crm_hw_confirm_bank(cesta->crm, cesta->off_pending);
-	} else {
-		ret = crm_hw_confirm_bank(cesta->crm, cesta->start_pending);
-		if (ret)
-			return ret;
-
-		ret = crm_hw_vote_result(cesta->crm, CRM_PERF_OFF, CRM_PERF_OFF,
-					 cesta->start_pending, &result);
-		if (ret && result.stage == CRM_REQUESTED)
-			cesta->off_pending = result.target;
-	}
+	ret = crm_hw_confirm_bank(cesta->crm, cesta->pending_bank);
 	if (ret)
 		return ret;
 
-	cesta->off_pending = 0;
-	cesta->start_pending = 0;
-	cesta->released = true;
+	if (cesta->state == CESTA_START_PENDING) {
+		ret = crm_hw_vote_result(cesta->crm, CRM_PERF_OFF, CRM_PERF_OFF,
+					 cesta->pending_bank, &result);
+		if (ret) {
+			if (result.stage == CRM_REQUESTED) {
+				cesta->pending_bank = result.target;
+				cesta->state = CESTA_OFF_PENDING;
+			}
+			return ret;
+		}
+	}
+
+	cesta->pending_bank = 0;
+	cesta->state = CESTA_RELEASED;
 	return 0;
 }
 
@@ -306,16 +324,16 @@ int qcom_cesta_stop(struct qcom_pcie *pcie)
 
 	if (!cesta)
 		return 0;
-	if (cesta->broken)
+	if (cesta->state == CESTA_BROKEN)
 		return -EIO;
-	if (cesta->start_pending)
+	if (qcom_cesta_pending(cesta))
 		return qcom_cesta_discharge(cesta);
-	if (!cesta->running)
+	if (!qcom_cesta_started(cesta))
 		return 0;
 
 	ret = crm_hw_vote(cesta->crm, CRM_PERF_OFF, CRM_PERF_OFF);
 	if (ret) {
-		cesta->broken = true;
+		cesta->state = CESTA_BROKEN;
 		dev_err(pcie->pci->dev, "CESTA release failed: %d\n", ret);
 		return ret;
 	}
@@ -324,8 +342,7 @@ int qcom_cesta_stop(struct qcom_pcie *pcie)
 	 * CESTA acknowledges the off vote but does not take the controller
 	 * back afterwards: the link is no longer kept through suspend.
 	 */
-	cesta->running = false;
-	cesta->released = true;
+	cesta->state = CESTA_RELEASED;
 	pcie->pci->pp.bridge->suspend_keeps_link = 0;
 	pcie->pci->pp.bridge->suspend_keeps_link_always = 0;
 	return 0;
@@ -340,9 +357,9 @@ int qcom_cesta_take_core(struct qcom_pcie *pcie)
 
 	if (!cesta)
 		return 0;
-	if (cesta->broken || cesta->held || cesta->child)
+	if (cesta->state == CESTA_BROKEN || cesta->state == CESTA_HELD || cesta->child)
 		return -EBUSY;
-	if (cesta->start_pending)
+	if (qcom_cesta_pending(cesta))
 		return qcom_cesta_stop(pcie);
 	if (!cesta->hwmode && !cesta->return_pending)
 		return 0;
@@ -497,8 +514,7 @@ static int qcom_cesta_fail(struct qcom_pcie *pcie, int error)
 	struct qcom_cesta *cesta = pcie->cesta;
 	struct device *dev = pcie->pci->dev;
 
-	cesta->broken = true;
-	cesta->held = false;
+	cesta->state = CESTA_BROKEN;
 	if (cesta->child) {
 		put_device(&cesta->child->dev);
 		cesta->child = NULL;
@@ -648,7 +664,7 @@ static int qcom_cesta_reclaim(struct qcom_pcie *pcie, bool abort)
 	ret = qcom_cesta_unblock(pcie);
 	if (ret)
 		goto fail;
-	cesta->held = false;
+	cesta->state = CESTA_ACTIVE;
 	return 0;
 fail:
 	return qcom_cesta_fail(pcie, ret);
@@ -706,7 +722,7 @@ static int qcom_cesta_suspend(struct qcom_pcie *pcie)
 		if (ret)
 			goto abort;
 	}
-	cesta->held = true;
+	cesta->state = CESTA_HELD;
 	return 0;
 
 entry_error:
@@ -798,7 +814,7 @@ int qcom_cesta_suspend_noirq(struct qcom_pcie *pcie)
 	struct qcom_cesta *cesta = pcie->cesta;
 	int ret;
 
-	if (cesta->broken)
+	if (cesta->state == CESTA_BROKEN)
 		return -EIO;
 	if (cesta->return_pending) {
 		ret = qcom_cesta_take_core(pcie);
@@ -808,7 +824,7 @@ int qcom_cesta_suspend_noirq(struct qcom_pcie *pcie)
 
 	pci_walk_bus(pcie->pci->pp.bridge->bus, qcom_pcie_ep_scan_one, &scan);
 	if (!scan.kept) {
-		if (!cesta->running)
+		if (!qcom_cesta_started(cesta))
 			return 1;
 		ret = qcom_cesta_confirm(pcie);
 		if (ret)
@@ -816,7 +832,8 @@ int qcom_cesta_suspend_noirq(struct qcom_pcie *pcie)
 		ret = qcom_cesta_link(pcie);
 		return ret < 0 ? ret : 1;
 	}
-	if (!cesta->running || scan.dropped || pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
+	if (!qcom_cesta_started(cesta) || scan.dropped ||
+	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
 		return -EBUSY;
 	if (cesta->perf != CRM_PERF_GEN(2))
 		return -EOPNOTSUPP;
@@ -851,40 +868,39 @@ void qcom_cesta_post_init(struct qcom_pcie *pcie)
 	 * CESTA needs a running link: it takes over in the state the link
 	 * is in, and the CRM vote does not complete before the PHY is up.
 	 */
-	if (pcie->cesta && !pcie->cesta->running && !pcie->cesta->released &&
-	    !pcie->cesta->start_pending && dw_pcie_link_up(pci))
+	if (pcie->cesta && pcie->cesta->state == CESTA_INIT && dw_pcie_link_up(pci))
 		qcom_cesta_start(pcie);
 }
 
 bool qcom_cesta_keeps_link(const struct qcom_cesta *cesta)
 {
-	return cesta && !cesta->released && !cesta->start_pending;
+	return cesta && (cesta->state == CESTA_INIT || qcom_cesta_started(cesta));
 }
 
 bool qcom_cesta_broken(const struct qcom_cesta *cesta)
 {
-	return cesta && cesta->broken;
+	return cesta && cesta->state == CESTA_BROKEN;
 }
 
 bool qcom_cesta_irq_blocked(const struct qcom_cesta *cesta)
 {
-	return cesta && (cesta->broken || cesta->child);
+	return cesta && (cesta->state == CESTA_BROKEN || cesta->child);
 }
 
 bool qcom_cesta_held(const struct qcom_cesta *cesta)
 {
-	return cesta && cesta->held;
+	return cesta && cesta->state == CESTA_HELD;
 }
 
 bool qcom_cesta_speed_available(const struct qcom_cesta *cesta)
 {
-	return !cesta || !(cesta->broken || cesta->held || cesta->child ||
-			   cesta->start_pending || cesta->off_pending || cesta->return_pending);
+	return !cesta || !(qcom_cesta_broken(cesta) || qcom_cesta_held(cesta) ||
+			   cesta->child || qcom_cesta_pending(cesta) || cesta->return_pending);
 }
 
 int qcom_cesta_check_speed(struct qcom_pcie *pcie)
 {
-	if (pcie->cesta && pcie->cesta->running)
+	if (pcie->cesta && qcom_cesta_started(pcie->cesta))
 		return qcom_cesta_confirm(pcie);
 
 	return 0;
